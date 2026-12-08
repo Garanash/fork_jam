@@ -1,0 +1,15 @@
+[Unit]
+Description=fork_jam — сервер онлайн-репетиций (jam-server)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/forkjam
+EnvironmentFile=/opt/forkjam/.env
+ExecStart=/opt/forkjam/jam-server
+Restart=always
+RestartSec=3
+# Логи: journalctl -u jam-server -f
+
+[Install]
+WantedBy=multi-user.target

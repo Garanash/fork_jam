@@ -1,0 +1,6 @@
+# fork_jam на VPS: HTTPS + проксирование на jam-server.
+# Сертификат Let's Encrypt получается автоматически (порт 80/443).
+
+forkjam.ru {
+	reverse_proxy 127.0.0.1:8080
+}
