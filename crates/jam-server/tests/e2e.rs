@@ -2,7 +2,7 @@
 //!
 //! Сценарий: регистрация двух пользователей → создание комнаты → вход обоих
 //! по WebSocket → регистрация UDP-адресов (Hello) → релея аудио-кадра от
-//! одного участника другому → текстовый чат.
+//! одного участника другому → текстовый чат → аудио через WebSocket→UDP мост.
 
 use std::process::{Child, Command};
 use std::time::Duration;
@@ -254,4 +254,72 @@ async fn e2e_two_users_room_chat_and_audio_relay() {
     })
     .await
     .expect("alice не получила сообщение чата");
+
+    // 6. WebSocket→UDP медиа-мост: оба участника уже вошли в комнату выше.
+    let media_ws_url = |token: &str| {
+        format!(
+            "ws://127.0.0.1:{HTTP_PORT}/ws/media/{}?token={token}",
+            room.id
+        )
+    };
+    let (mut media_a, _) = timeout(T, tokio_tungstenite::connect_async(media_ws_url(&token_a)))
+        .await
+        .unwrap()
+        .unwrap();
+    let (mut media_b, _) = timeout(T, tokio_tungstenite::connect_async(media_ws_url(&token_b)))
+        .await
+        .unwrap()
+        .unwrap();
+    // on_upgrade отправляет начальный Hello; ждём регистрации обоих UDP-адресов.
+    sleep(Duration::from_millis(300)).await;
+
+    let bridged_audio = MediaPacket {
+        kind: MediaKind::Audio,
+        room_id: room.id,
+        user_id: user_a.id,
+        seq: 99,
+        timestamp_us: 54321,
+        payload: Bytes::from_static(b"websocket-opus-frame"),
+    };
+    media_a
+        .send(tokio_tungstenite::tungstenite::Message::Binary(
+            bridged_audio.encode().freeze(),
+        ))
+        .await
+        .unwrap();
+
+    let bridged = timeout(T, async {
+        loop {
+            match media_b.next().await.unwrap().unwrap() {
+                tokio_tungstenite::tungstenite::Message::Binary(raw) => return raw,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("bob не получил аудио через медиа-мост");
+    let bridged = MediaPacket::decode(&bridged).unwrap();
+    assert_eq!(bridged.kind, MediaKind::Audio);
+    assert_eq!(bridged.room_id, room.id);
+    assert_eq!(bridged.user_id, user_a.id);
+    assert_eq!(bridged.seq, 99);
+    assert_eq!(&bridged.payload[..], b"websocket-opus-frame");
+
+    // Отправитель не получает собственный пакет обратно через мост.
+    let media_echo = timeout(Duration::from_millis(500), media_a.next()).await;
+    assert!(media_echo.is_err(), "медиа-мост вернул собственный кадр");
+
+    // JWT сам по себе недостаточен: нужно активное участие через /ws/room.
+    let (outsider_token, _) = register(&client, "charlie-e2e").await;
+    let outsider_error = match tokio_tungstenite::connect_async(media_ws_url(&outsider_token)).await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("посторонний пользователь смог открыть медиа-канал"),
+    };
+    match outsider_error {
+        tokio_tungstenite::tungstenite::Error::Http(response) => {
+            assert_eq!(response.status().as_u16(), 403);
+        }
+        other => panic!("неожиданная ошибка подключения постороннего: {other}"),
+    }
 }

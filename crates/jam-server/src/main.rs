@@ -7,6 +7,7 @@ mod auth;
 mod config;
 mod db;
 mod error;
+mod media_ws;
 mod oauth;
 mod relay;
 mod rooms;
@@ -17,6 +18,7 @@ use std::sync::Arc;
 use axum::routing::{get, post};
 use axum::Router;
 use dashmap::DashMap;
+use tower_http::cors::CorsLayer;
 
 use crate::config::Config;
 use crate::relay::RelayTable;
@@ -87,6 +89,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/auth/oauth/{provider}/callback", get(oauth::callback))
         .route("/rooms", get(rooms::list_rooms).post(rooms::create_room))
         .route("/ws/room/{id}", get(ws::ws_handler))
+        .route("/ws/media/{id}", get(media_ws::ws_handler))
+        // Веб-клиент использует Bearer-токены, а не cookies; разрешаем запросы с localhost.
+        .layer(CorsLayer::permissive())
         .with_state(state.clone());
 
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", state.config.http_port)).await?;

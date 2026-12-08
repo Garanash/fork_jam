@@ -9,3 +9,5 @@ settings.toml
 /installer/package
 JamSpace.app
 JamSpace-macos-arm64.dmg
+/app/node_modules
+/app/dist
