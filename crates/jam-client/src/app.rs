@@ -35,7 +35,14 @@ mod theme {
     pub const BTN_NEUTRAL_BORDER: Color32 = Color32::from_rgb(62, 64, 76);
     pub const BTN_NEUTRAL_BORDER_HI: Color32 = Color32::from_rgb(88, 90, 104);
     pub const INPUT_BG: Color32 = Color32::from_rgb(23, 24, 30);
+    pub const PANEL: Color32 = Color32::from_rgb(20, 21, 27); // верхняя/боковая панель
+    pub const DANGER: Color32 = Color32::from_rgb(153, 27, 27);
+    pub const GREEN: Color32 = Color32::from_rgb(74, 222, 128);
+    pub const RED: Color32 = Color32::from_rgb(248, 113, 113);
 }
+
+/// Основной сервер (Москва).
+const MAIN_SERVER_URL: &str = "http://127.0.0.1:8080";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -57,6 +64,8 @@ pub struct JamApp {
     username: String,
     password: String,
     token_input: String,
+    /// false — «Москва (основной)», true — пользовательский адрес сервера.
+    server_custom: bool,
 
     // --- экран комнат ---
     profile_name: String,
@@ -101,6 +110,9 @@ pub struct JamApp {
 
     // --- брендинг ---
     textures: HashMap<&'static str, egui::TextureHandle>,
+
+    /// Отладка: автоматически войти в первую комнату (env FJ_AUTOJOIN=1).
+    autojoin: bool,
 }
 
 impl JamApp {
@@ -152,6 +164,7 @@ impl JamApp {
             login_tab_token: false,
             password: String::new(),
             token_input: String::new(),
+            server_custom: false,
             rooms: Vec::new(),
             rooms_loading: has_token,
             new_room_name: String::new(),
@@ -182,6 +195,7 @@ impl JamApp {
             own_tex: None,
             remote_tex: HashMap::new(),
             textures: HashMap::new(),
+            autojoin: std::env::var("FJ_AUTOJOIN").as_deref() == Ok("1"),
         }
     }
 
@@ -215,6 +229,15 @@ impl JamApp {
                 self.status = m;
             }
             NetEvent::Rooms(list) => {
+                // Отладочный автовход: FJ_AUTOJOIN=1 → сразу в первую комнату.
+                if self.autojoin && !list.is_empty() {
+                    self.autojoin = false;
+                    let id = list[0].id;
+                    self.rooms = list;
+                    self.rooms_loading = false;
+                    self.net.send(NetCmd::JoinRoom { room_id: id });
+                    return;
+                }
                 self.rooms = list;
                 self.rooms_loading = false;
             }
@@ -536,6 +559,70 @@ impl JamApp {
         );
     }
 
+    /// Акцентная кнопка — основное действие (фиолетовая).
+    fn btn_primary(text: impl Into<String>) -> egui::Button<'static> {
+        egui::Button::new(
+            egui::RichText::new(text.into())
+                .strong()
+                .color(egui::Color32::WHITE),
+        )
+        .fill(theme::ACCENT)
+        .corner_radius(egui::CornerRadius::same(8))
+    }
+
+    /// Нейтральная кнопка — второстепенное действие.
+    fn btn_neutral(text: impl Into<String>) -> egui::Button<'static> {
+        egui::Button::new(egui::RichText::new(text.into()).color(theme::TEXT))
+            .fill(theme::BTN_NEUTRAL)
+            .stroke(egui::Stroke::new(1.0, theme::BTN_NEUTRAL_BORDER))
+            .corner_radius(egui::CornerRadius::same(8))
+    }
+
+    /// Кнопка опасного/активного состояния (мьют, стоп запись).
+    fn btn_danger(text: impl Into<String>) -> egui::Button<'static> {
+        egui::Button::new(
+            egui::RichText::new(text.into())
+                .strong()
+                .color(egui::Color32::WHITE),
+        )
+        .fill(theme::DANGER)
+        .corner_radius(egui::CornerRadius::same(8))
+    }
+
+    /// Заголовок секции в фирменном стиле.
+    fn heading(ui: &mut egui::Ui, text: &str) {
+        ui.label(
+            egui::RichText::new(text)
+                .size(16.0)
+                .strong()
+                .color(theme::TEXT),
+        );
+    }
+
+    /// Приглушённый поясняющий текст.
+    fn muted(ui: &mut egui::Ui, text: impl Into<String>) {
+        ui.label(
+            egui::RichText::new(text.into())
+                .size(12.0)
+                .color(theme::MUTED),
+        );
+    }
+
+    /// Цветной кружок статуса (шрифтовых глифов ●/■ в egui нет — рисуем).
+    fn status_dot(ui: &mut egui::Ui, color: egui::Color32) {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+        ui.painter().circle_filled(rect.center(), 4.5, color);
+    }
+
+    /// Рамка-карточка в фирменном стиле.
+    fn card() -> egui::Frame {
+        egui::Frame::new()
+            .fill(theme::CARD)
+            .stroke(egui::Stroke::new(1.0, theme::CARD_BORDER))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::symmetric(14, 12))
+    }
+
     fn ui_login(&mut self, ui: &mut egui::Ui) {
         let frame = egui::Frame::new().fill(theme::BG);
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
@@ -578,14 +665,49 @@ impl JamApp {
                             // egui дочерние виджеты центрируются, отсюда «прыгающие» лейблы).
                             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
 
-                        // Сервер — компактная строка сверху.
+                        // Сервер: основной (Москва) или свой адрес.
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new("Сервер").color(theme::MUTED).size(12.0),
                             );
+                            let selected = if self.server_custom {
+                                "Свой адрес"
+                            } else {
+                                "Москва (основной)"
+                            };
+                            egui::ComboBox::from_id_salt("server_select")
+                                .selected_text(
+                                    egui::RichText::new(selected)
+                                        .size(12.5)
+                                        .color(theme::TEXT),
+                                )
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            !self.server_custom,
+                                            "Москва (основной)",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.server_custom = false;
+                                        self.settings.server_url =
+                                            MAIN_SERVER_URL.to_string();
+                                        self.settings.save();
+                                    }
+                                    if ui
+                                        .selectable_label(self.server_custom, "Свой адрес")
+                                        .clicked()
+                                    {
+                                        self.server_custom = true;
+                                    }
+                                });
+                        });
+                        if self.server_custom {
+                            ui.add_space(4.0);
                             if ui
                                 .add(
                                     egui::TextEdit::singleline(&mut self.settings.server_url)
+                                        .hint_text("http://адрес:порт")
                                         .desired_width(f32::INFINITY)
                                         .text_color(theme::TEXT),
                                 )
@@ -593,7 +715,7 @@ impl JamApp {
                             {
                                 self.settings.save();
                             }
-                        });
+                        }
                         ui.add_space(12.0);
 
                         // Вкладки-сегменты.
@@ -770,132 +892,211 @@ impl JamApp {
     }
 
     fn ui_rooms(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::top("top_rooms").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("Комнаты");
-                ui.separator();
-                ui.label(format!("Вы: {}", self.profile_name));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Выйти из аккаунта").clicked() {
-                        self.net.send(NetCmd::Logout);
-                        self.settings.token.clear();
-                        self.settings.save();
-                        self.screen = Screen::Login;
-                        self.status = String::new();
-                    }
-                });
-            });
-        });
-
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button("Обновить").clicked() {
-                    self.rooms_loading = true;
-                    self.net.send(NetCmd::ListRooms);
-                }
-                if self.rooms_loading {
-                    ui.spinner();
-                }
-                if !self.status.is_empty() {
-                    ui.colored_label(egui::Color32::LIGHT_BLUE, &self.status);
-                }
-            });
-            ui.separator();
-
-            ui.columns(2, |cols| {
-                let ui = &mut cols[0];
-                ui.heading("Список комнат");
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    if self.rooms.is_empty() && !self.rooms_loading {
-                        ui.label("Комнат пока нет — создайте свою справа.");
-                    }
-                    let mut join: Option<jam_core::RoomId> = None;
-                    for room in &self.rooms {
-                        ui.group(|ui| {
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.strong(&room.name);
-                                    ui.label(format!(
-                                        "Участники: {}/{}",
-                                        room.participants, room.max_participants
-                                    ));
-                                });
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.button("Войти").clicked() {
-                                            join = Some(room.id);
-                                        }
-                                    },
-                                );
-                            });
-                        });
-                    }
-                    if let Some(id) = join {
-                        self.status = "Вход в комнату…".to_string();
-                        self.net.send(NetCmd::JoinRoom { room_id: id });
-                    }
-                });
-
-                let ui = &mut cols[1];
-                ui.heading("Создать комнату");
+        // Верхняя панель: бренд + пользователь + выход.
+        egui::Panel::top("top_rooms")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::PANEL)
+                    .inner_margin(egui::Margin::symmetric(14, 10)),
+            )
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Название:");
-                    ui.text_edit_singleline(&mut self.new_room_name);
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Макс. участников:");
-                    ui.add(egui::Slider::new(&mut self.new_room_max, 2..=16));
-                });
-                let can_create = !self.new_room_name.trim().is_empty();
-                if ui.add_enabled(can_create, egui::Button::new("Создать")).clicked() {
-                    self.net.send(NetCmd::CreateRoom {
-                        name: self.new_room_name.trim().to_string(),
-                        max_participants: Some(self.new_room_max),
+                    let emblem = self.tex(ui, "emblem", LOGO_BYTES);
+                    ui.add(egui::Image::new(&emblem).max_height(24.0));
+                    ui.label(
+                        egui::RichText::new("ForkJam")
+                            .size(16.5)
+                            .strong()
+                            .color(theme::TEXT),
+                    );
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!("Вы: {}", self.profile_name))
+                            .size(12.5)
+                            .color(theme::MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(Self::btn_neutral("Выйти из аккаунта")).clicked() {
+                            self.net.send(NetCmd::Logout);
+                            self.settings.token.clear();
+                            self.settings.save();
+                            self.screen = Screen::Login;
+                            self.status = String::new();
+                        }
                     });
-                }
+                });
             });
-        });
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(egui::Margin::symmetric(18, 14)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.add(Self::btn_neutral("Обновить список")).clicked() {
+                        self.rooms_loading = true;
+                        self.net.send(NetCmd::ListRooms);
+                    }
+                    if self.rooms_loading {
+                        ui.spinner();
+                    }
+                    if !self.status.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&self.status)
+                                .size(12.5)
+                                .color(theme::MUTED),
+                        );
+                    }
+                });
+                ui.add_space(12.0);
+
+                ui.columns(2, |cols| {
+                    // --- список комнат ---
+                    let ui = &mut cols[0];
+                    Self::heading(ui, "Комнаты");
+                    ui.add_space(8.0);
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        if self.rooms.is_empty() && !self.rooms_loading {
+                            Self::muted(ui, "Комнат пока нет — создайте свою справа.");
+                        }
+                        let mut join: Option<jam_core::RoomId> = None;
+                        for room in &self.rooms {
+                            Self::card().show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(&room.name)
+                                                .size(14.5)
+                                                .strong()
+                                                .color(theme::TEXT),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Участники: {}/{}",
+                                                room.participants, room.max_participants
+                                            ))
+                                            .size(12.0)
+                                            .color(theme::MUTED),
+                                        );
+                                    });
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.add(Self::btn_primary("Войти")).clicked() {
+                                                join = Some(room.id);
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                            ui.add_space(8.0);
+                        }
+                        if let Some(id) = join {
+                            self.status = "Вход в комнату…".to_string();
+                            self.net.send(NetCmd::JoinRoom { room_id: id });
+                        }
+                    });
+
+                    // --- создание комнаты ---
+                    let ui = &mut cols[1];
+                    Self::heading(ui, "Создать комнату");
+                    ui.add_space(8.0);
+                    Self::card().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        Self::muted(ui, "Название");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.new_room_name)
+                                .hint_text("Например: Репетиция квартета")
+                                .desired_width(f32::INFINITY)
+                                .text_color(theme::TEXT)
+                                .margin(egui::Margin::symmetric(10, 8)),
+                        );
+                        ui.add_space(10.0);
+                        Self::muted(ui, "Максимум участников");
+                        ui.add_space(2.0);
+                        ui.add(egui::Slider::new(&mut self.new_room_max, 2..=16));
+                        ui.add_space(12.0);
+                        let can_create = !self.new_room_name.trim().is_empty();
+                        if ui
+                            .add_enabled(can_create, Self::btn_primary("Создать комнату"))
+                            .clicked()
+                        {
+                            self.net.send(NetCmd::CreateRoom {
+                                name: self.new_room_name.trim().to_string(),
+                                max_participants: Some(self.new_room_max),
+                            });
+                        }
+                    });
+                });
+            });
     }
 
     fn ui_room(&mut self, ui: &mut egui::Ui) {
         // Верхняя панель
-        egui::Panel::top("top_room").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let name = self
-                    .room
-                    .as_ref()
-                    .map(|r| r.name.clone())
-                    .unwrap_or_else(|| "Комната".to_string());
-                ui.heading(name);
-                if !self.status.is_empty() {
-                    ui.separator();
-                    ui.colored_label(egui::Color32::LIGHT_BLUE, &self.status);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Покинуть комнату").clicked() {
-                        self.net.send(NetCmd::LeaveRoom);
+        egui::Panel::top("top_room")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::PANEL)
+                    .inner_margin(egui::Margin::symmetric(14, 10)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let name = self
+                        .room
+                        .as_ref()
+                        .map(|r| r.name.clone())
+                        .unwrap_or_else(|| "Комната".to_string());
+                    ui.label(
+                        egui::RichText::new(name)
+                            .size(16.5)
+                            .strong()
+                            .color(theme::TEXT),
+                    );
+                    if !self.status.is_empty() {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(&self.status)
+                                .size(12.5)
+                                .color(theme::MUTED),
+                        );
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(Self::btn_neutral("Покинуть комнату")).clicked() {
+                            self.net.send(NetCmd::LeaveRoom);
+                        }
+                    });
                 });
             });
-        });
 
         // Левая панель: мои настройки + участники
         let mut input_device_changed = false;
         let mut output_device_changed = false;
         egui::Panel::left("left_room")
             .default_size(300.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::PANEL)
+                    .inner_margin(egui::Margin::symmetric(14, 12)),
+            )
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading("Мой звук");
+                    Self::heading(ui, "Мой звук");
+                    ui.add_space(6.0);
                     if let Some(err) = &self.audio_error {
-                        ui.colored_label(egui::Color32::LIGHT_RED, err);
+                        ui.colored_label(theme::RED, err);
                     }
 
                     ui.horizontal(|ui| {
-                        ui.label("Микрофон:");
-                        let label = if self.muted { "выключен" } else { "включён" };
-                        if ui.button(label).clicked() {
+                        Self::muted(ui, "Микрофон");
+                        let btn = if self.muted {
+                            Self::btn_danger("выключен")
+                        } else {
+                            Self::btn_neutral("включён")
+                        };
+                        if ui.add(btn).clicked() {
                             self.muted = !self.muted;
                             if let Some(e) = &self.engine {
                                 e.set_muted(self.muted);
@@ -904,28 +1105,28 @@ impl JamApp {
                         }
                     });
 
-                    ui.horizontal(|ui| {
-                        ui.label("Громкость входа:");
-                        if ui
-                            .add(egui::Slider::new(&mut self.input_gain, 0.0..=2.0))
-                            .changed()
-                        {
-                            if let Some(e) = &self.engine {
-                                e.set_input_gain(self.input_gain);
-                            }
-                            self.net.send(NetCmd::SetGain(self.input_gain));
+                    ui.add_space(4.0);
+                    Self::muted(ui, "Громкость входа");
+                    if ui
+                        .add(egui::Slider::new(&mut self.input_gain, 0.0..=2.0))
+                        .changed()
+                    {
+                        if let Some(e) = &self.engine {
+                            e.set_input_gain(self.input_gain);
                         }
-                    });
+                        self.net.send(NetCmd::SetGain(self.input_gain));
+                    }
 
-                    ui.horizontal(|ui| {
-                        ui.label("Уровень входа:");
-                        ui.add(
-                            egui::ProgressBar::new(self.input_level)
-                                .desired_width(120.0)
-                                .show_percentage(),
-                        );
-                    });
+                    ui.add_space(4.0);
+                    Self::muted(ui, "Уровень входа");
+                    ui.add(
+                        egui::ProgressBar::new(self.input_level)
+                            .desired_width(ui.available_width())
+                            .fill(theme::ACCENT)
+                            .show_percentage(),
+                    );
 
+                    ui.add_space(6.0);
                     if ui
                         .checkbox(&mut self.monitor, "Локальный мониторинг (слышать себя)")
                         .changed()
@@ -935,7 +1136,7 @@ impl JamApp {
                         }
                     }
 
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                     if Self::device_combo(
                         ui,
                         "Входное устройство",
@@ -953,9 +1154,9 @@ impl JamApp {
                         output_device_changed = true;
                     }
 
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.heading("Участники");
+                    ui.add_space(14.0);
+                    Self::heading(ui, "Участники");
+                    ui.add_space(6.0);
 
                     let ids: Vec<UserId> = self.order.clone();
                     let mut gain_updates: Vec<(UserId, f32)> = Vec::new();
@@ -964,22 +1165,29 @@ impl JamApp {
                         let is_me = self.me.as_ref().map(|m| m.user_id) == Some(id);
                         let level = self.levels.get(&id).copied().unwrap_or(0.0);
                         let gain = self.remote_gains.get(&id).copied().unwrap_or(1.0);
-                        ui.group(|ui| {
+                        Self::card().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                let (mark, color) = if p.muted {
-                                    ("■", egui::Color32::LIGHT_RED)
-                                } else {
-                                    ("●", egui::Color32::LIGHT_GREEN)
-                                };
-                                ui.colored_label(color, mark);
-                                ui.strong(&p.display_name);
+                                let color = if p.muted { theme::RED } else { theme::GREEN };
+                                Self::status_dot(ui, color);
+                                ui.label(
+                                    egui::RichText::new(&p.display_name)
+                                        .strong()
+                                        .color(theme::TEXT),
+                                );
                                 if is_me {
-                                    ui.label("(вы)");
+                                    ui.label(
+                                        egui::RichText::new("(вы)")
+                                            .size(12.0)
+                                            .color(theme::MUTED),
+                                    );
                                 }
                             });
                             ui.horizontal(|ui| {
                                 ui.add(
-                                    egui::ProgressBar::new(level).desired_width(90.0),
+                                    egui::ProgressBar::new(level)
+                                        .desired_width(90.0)
+                                        .fill(theme::ACCENT),
                                 );
                                 if !is_me {
                                     let mut g = gain;
@@ -995,6 +1203,7 @@ impl JamApp {
                                 }
                             });
                         });
+                        ui.add_space(6.0);
                     }
                     for (id, g) in gain_updates {
                         self.remote_gains.insert(id, g);
@@ -1024,28 +1233,45 @@ impl JamApp {
         }
 
         // Центральная панель: видео, семплер/лупер, чат
-        egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                self.ui_video_panel(ui);
-                ui.add_space(8.0);
-                ui.separator();
-                self.ui_sampler_panel(ui);
-                ui.add_space(8.0);
-                ui.separator();
-                self.ui_looper_panel(ui);
-                ui.add_space(8.0);
-                ui.separator();
-                self.ui_chat_panel(ui);
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(egui::Margin::symmetric(16, 12)),
+            )
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    Self::card().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        self.ui_video_panel(ui);
+                    });
+                    ui.add_space(10.0);
+                    Self::card().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        self.ui_sampler_panel(ui);
+                    });
+                    ui.add_space(10.0);
+                    Self::card().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        self.ui_looper_panel(ui);
+                    });
+                    ui.add_space(10.0);
+                    Self::card().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        self.ui_chat_panel(ui);
+                    });
+                    ui.add_space(10.0);
+                });
             });
-        });
     }
 
     fn ui_video_panel(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Видео");
+        Self::heading(ui, "Видео");
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             // Собственная камера
             ui.vertical(|ui| {
-                ui.label("Вы");
+                Self::muted(ui, "Вы");
                 match &self.own_tex {
                     Some(t) => {
                         ui.image((t.id(), egui::vec2(160.0, 120.0)));
@@ -1055,13 +1281,19 @@ impl JamApp {
                             egui::vec2(160.0, 120.0),
                             egui::Sense::hover(),
                         );
-                        ui.painter().rect_filled(rect, 4.0, egui::Color32::from_gray(30));
+                        ui.painter().rect(
+                            rect,
+                            egui::CornerRadius::same(8),
+                            theme::INPUT_BG,
+                            egui::Stroke::new(1.0, theme::CARD_BORDER),
+                            egui::StrokeKind::Inside,
+                        );
                         ui.painter().text(
                             rect.center(),
                             egui::Align2::CENTER_CENTER,
                             "камера недоступна",
-                            egui::FontId::default(),
-                            egui::Color32::GRAY,
+                            egui::FontId::proportional(12.0),
+                            theme::MUTED,
                         );
                     }
                 }
@@ -1079,7 +1311,7 @@ impl JamApp {
                     .unwrap_or_else(|| "участник".to_string());
                 let tex = self.remote_tex.get(&id).map(|t| (t.id(), t.resolution_vec2()));
                 ui.vertical(|ui| {
-                    ui.label(name);
+                    Self::muted(ui, name);
                     match tex {
                         Some((tid, _sz)) => {
                             ui.image((tid, egui::vec2(160.0, 120.0)));
@@ -1089,7 +1321,13 @@ impl JamApp {
                                 egui::vec2(160.0, 120.0),
                                 egui::Sense::hover(),
                             );
-                            ui.painter().rect_filled(rect, 4.0, egui::Color32::from_gray(30));
+                            ui.painter().rect(
+                                rect,
+                                egui::CornerRadius::same(8),
+                                theme::INPUT_BG,
+                                egui::Stroke::new(1.0, theme::CARD_BORDER),
+                                egui::StrokeKind::Inside,
+                            );
                         }
                     }
                 });
@@ -1098,19 +1336,31 @@ impl JamApp {
     }
 
     fn ui_sampler_panel(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Семплер");
+        Self::heading(ui, "Семплер");
+        ui.add_space(4.0);
         let mut trigger: Option<usize> = None;
         let mut load: Option<usize> = None;
         egui::Grid::new("sampler_grid").num_columns(4).show(ui, |ui| {
             for i in 0..self.bus.sampler.pads.len() {
                 let pad = &mut self.bus.sampler.pads[i];
                 ui.vertical(|ui| {
-                    let label = if pad.is_loaded() {
+                    let loaded = pad.is_loaded();
+                    let label = if loaded {
                         pad.label.clone()
                     } else {
                         format!("{} (пусто)", pad.label)
                     };
-                    let btn = egui::Button::new(label).min_size(egui::vec2(140.0, 42.0));
+                    let btn = egui::Button::new(
+                        egui::RichText::new(label)
+                            .color(if loaded { theme::TEXT } else { theme::MUTED }),
+                    )
+                    .fill(theme::BTN_NEUTRAL)
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        if loaded { theme::ACCENT } else { theme::BTN_NEUTRAL_BORDER },
+                    ))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .min_size(egui::vec2(140.0, 42.0));
                     if ui.add(btn).clicked() {
                         trigger = Some(i);
                     }
@@ -1147,10 +1397,15 @@ impl JamApp {
 
     fn ui_looper_panel(&mut self, ui: &mut egui::Ui) {
         use crate::looper::RecordSource;
-        ui.heading("Лупер");
+        Self::heading(ui, "Лупер");
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let rec_label = if self.bus.looper.recording { "Стоп запись" } else { "Запись" };
-            if ui.button(rec_label).clicked() {
+            let rec_btn = if self.bus.looper.recording {
+                Self::btn_neutral("■ Стоп запись")
+            } else {
+                Self::btn_danger("● Запись")
+            };
+            if ui.add(rec_btn).clicked() {
                 if self.bus.looper.recording {
                     self.bus.looper.stop_record();
                     self.stop_input_tap();
@@ -1163,25 +1418,32 @@ impl JamApp {
             }
             let play_label = if self.bus.looper.playing { "Пауза" } else { "Пуск" };
             if ui
-                .add_enabled(self.bus.looper.has_loop(), egui::Button::new(play_label))
+                .add_enabled(self.bus.looper.has_loop(), Self::btn_neutral(play_label))
                 .clicked()
             {
                 self.bus.looper.toggle_play();
             }
             if ui
-                .add_enabled(self.bus.looper.has_loop(), egui::Button::new("Очистить"))
+                .add_enabled(self.bus.looper.has_loop(), Self::btn_neutral("Очистить"))
                 .clicked()
             {
                 self.bus.looper.clear();
             }
-            ui.label(self.bus.looper.status());
+            ui.label(
+                egui::RichText::new(self.bus.looper.status())
+                    .size(12.5)
+                    .color(theme::MUTED),
+            );
         });
         ui.horizontal(|ui| {
-            ui.label("Источник записи:");
+            Self::muted(ui, "Источник записи:");
             ui.selectable_value(&mut self.bus.looper.source, RecordSource::Input, "С входа (мик/лайн)");
             ui.selectable_value(&mut self.bus.looper.source, RecordSource::Bus, "С шины (семплер/луп)");
         });
-        ui.small("«С входа» пишет сигнал выбранного аудиоустройства (микрофон, линейный вход звуковой карты).");
+        Self::muted(
+            ui,
+            "«С входа» пишет сигнал выбранного аудиоустройства (микрофон, линейный вход звуковой карты).",
+        );
     }
 
     /// Подписаться на tap входного PCM (лупер пишет «с входа»).
@@ -1202,27 +1464,41 @@ impl JamApp {
     }
 
     fn ui_chat_panel(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Чат");
+        Self::heading(ui, "Чат");
+        ui.add_space(4.0);
         egui::ScrollArea::vertical()
             .id_salt("chat_scroll")
             .max_height(160.0)
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 for (t, name, text) in &self.chat {
-                    ui.label(format!("[{t}] {name}: {text}"));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("[{t}] {name}:"))
+                                .size(12.5)
+                                .color(theme::MUTED),
+                        );
+                        ui.label(
+                            egui::RichText::new(text).size(12.5).color(theme::TEXT),
+                        );
+                    });
                 }
             });
+        ui.add_space(6.0);
         let mut send = false;
         ui.horizontal(|ui| {
+            // Ширина поля — вся строка минус кнопка «Отправить» и отступы.
+            let w = (ui.available_width() - 120.0).max(120.0);
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut self.chat_input)
                     .hint_text("Сообщение…")
-                    .desired_width(f32::INFINITY),
+                    .desired_width(w)
+                    .margin(egui::Margin::symmetric(10, 8)),
             );
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 send = true;
             }
-            if ui.button("Отправить").clicked() {
+            if ui.add(Self::btn_primary("Отправить")).clicked() {
                 send = true;
             }
         });
