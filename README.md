@@ -23,8 +23,22 @@ npm ci
 npm run dev
 ```
 
-Откройте `http://localhost:7100/`. Веб-клиент подключается к `https://forkjam.ru`.
-Для сетевого звука используйте Chromium с WebCodecs. Подробности и команды проверки — в `app/README.md`.
+Публичная версия открыта на `https://forkjam.ru`. Для локальной разработки откройте
+`http://localhost:7100/`. Для сетевого звука используйте Chromium с WebCodecs.
+Подробности и команды проверки — в `app/README.md`.
+
+Публикация новой production-сборки на VPS с атомарным переключением релиза:
+
+```bash
+python deploy/publish_server.py
+npm --prefix app run build
+python deploy/publish_web.py
+```
+
+Перед публикацией сервера скрипт сохраняет SQLite и предыдущий бинарник, затем собирает
+Linux release на VPS и перезапускает `jam-server`. Caddy раздаёт `app/dist` из
+`/var/www/forkjam/current`; `/auth`, `/profile`, `/rooms`, `/invitations` и `/ws`
+проксируются в `jam-server`. Конфигурация — `deploy/Caddyfile`.
 
 ## Сборка
 

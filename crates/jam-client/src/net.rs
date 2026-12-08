@@ -310,7 +310,11 @@ impl Manager {
                 let url = format!("{}/rooms", self.server);
                 let evt = self.evt.clone();
                 tokio::spawn(async move {
-                    let body = CreateRoomRequest { name, max_participants };
+                    let body = CreateRoomRequest {
+                        name,
+                        max_participants,
+                        password: None,
+                    };
                     match rest_post::<_, RoomInfo>(&http, &url, &body, Some(&token)).await {
                         Ok(room) => {
                             let _ = evt.send(NetEvent::RoomCreated(room));

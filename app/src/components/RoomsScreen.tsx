@@ -1,20 +1,36 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
-import { ArrowRight, LogOut, Music2, Plus, RefreshCw, Radio, Users } from 'lucide-react'
+import { ArrowRight, LockKeyhole, Music2, Plus, Radio, RefreshCw, Users, X } from 'lucide-react'
+import { AccountHeader } from '@/components/AccountHeader'
 import { createRoom, listRooms, type RoomInfo, type Session } from '@/lib/api'
 
 interface RoomsScreenProps {
   session: Session
-  onJoin: (room: RoomInfo) => void
+  onJoinRequest: (room: RoomInfo) => void
+  onHome: () => void
+  onProfile: () => void
   onLogout: () => void
+  linkLoading: boolean
+  linkError: string
+  onDismissLinkError: () => void
 }
 
-export function RoomsScreen({ session, onJoin, onLogout }: RoomsScreenProps) {
+export function RoomsScreen({
+  session,
+  onJoinRequest,
+  onHome,
+  onProfile,
+  onLogout,
+  linkLoading,
+  linkError,
+  onDismissLinkError,
+}: RoomsScreenProps) {
   const [rooms, setRooms] = useState<RoomInfo[]>([])
   const [loading, setLoading] = useState(true)
   const [creating, setCreating] = useState(false)
   const [name, setName] = useState('')
   const [maxParticipants, setMaxParticipants] = useState(8)
+  const [password, setPassword] = useState('')
   const [error, setError] = useState('')
   const [roomsLoaded, setRoomsLoaded] = useState(false)
   const [serverOnline, setServerOnline] = useState<boolean | null>(null)
@@ -43,8 +59,14 @@ export function RoomsScreen({ session, onJoin, onLogout }: RoomsScreenProps) {
     setCreating(true)
     setError('')
     try {
-      const room = await createRoom(session.token, name.trim(), maxParticipants)
-      onJoin(room)
+      const room = await createRoom(session.token, {
+        name: name.trim(),
+        max_participants: maxParticipants,
+        password: password || null,
+      })
+      setName('')
+      setPassword('')
+      onJoinRequest(room)
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Не удалось создать комнату')
     } finally {
@@ -54,18 +76,13 @@ export function RoomsScreen({ session, onJoin, onLogout }: RoomsScreenProps) {
 
   return (
     <main className="rooms-page">
-      <header className="topbar">
-        <div className="brand-lockup">
-          <img src={`${import.meta.env.BASE_URL}emblem.png`} alt="fork_jam" />
-          <span className="brand-word">fork_jam</span>
-          <span className="brand-edition">WEB STUDIO</span>
-        </div>
-        <div className="account-area">
-          <span className={`server-pill ${serverOnline === false ? 'offline' : ''}`}>{serverOnline !== false && <span className="status-dot" />}{serverOnline === null ? 'Проверяем сервер' : serverOnline ? 'Сервер доступен' : 'Сервер недоступен'}</span>
-          <span className="account-name"><span className="avatar">{session.user.display_name.slice(0, 1).toUpperCase()}</span>{session.user.display_name}</span>
-          <button type="button" className="icon-button" onClick={onLogout} aria-label="Выйти из аккаунта" title="Выйти"><LogOut size={19} /></button>
-        </div>
-      </header>
+      <AccountHeader
+        user={session.user}
+        onHome={onHome}
+        onProfile={onProfile}
+        onLogout={onLogout}
+        actions={<span className={`server-pill ${serverOnline === false ? 'offline' : ''}`}>{serverOnline !== false && <span className="status-dot" />}{serverOnline === null ? 'Проверяем сервер' : serverOnline ? 'Сервер доступен' : 'Сервер недоступен'}</span>}
+      />
 
       <div className="rooms-content">
         <section className="rooms-heading">
@@ -79,6 +96,8 @@ export function RoomsScreen({ session, onJoin, onLogout }: RoomsScreenProps) {
           </button>
         </section>
 
+        {linkLoading && <div className="form-message link-message" role="status"><RefreshCw size={17} className="spin" />Открываем комнату по ссылке…</div>}
+        {linkError && <div className="form-message error link-message" role="alert"><span>Не удалось открыть комнату по ссылке: {linkError}</span><button type="button" className="icon-button" onClick={onDismissLinkError} aria-label="Закрыть ошибку ссылки"><X size={17} /></button></div>}
         {error && <div className="form-message error" role="alert">{error}</div>}
 
         <div className="rooms-grid">
@@ -96,13 +115,13 @@ export function RoomsScreen({ session, onJoin, onLogout }: RoomsScreenProps) {
                   const full = room.participants >= room.max_participants
                   return (
                     <article className="room-card" key={room.id}>
-                      <div className="room-card-icon"><Music2 size={23} /></div>
+                      <div className="room-card-icon">{room.password_protected ? <LockKeyhole size={22} /> : <Music2 size={23} />}</div>
                       <div className="room-card-copy">
                         <h3>{room.name}</h3>
                         <p><Users size={15} /> {room.participants} из {room.max_participants} участников</p>
                       </div>
-                      <span className={`room-activity ${room.participants > 0 ? 'active' : ''}`}>{room.participants > 0 ? 'В эфире' : 'Свободна'}</span>
-                      <button type="button" className="button button-secondary room-join" onClick={() => onJoin(room)} disabled={full} aria-label={`Войти в комнату ${room.name}`}>
+                      <span className={`room-activity ${room.participants > 0 ? 'active' : ''}`}>{room.password_protected ? 'По паролю' : room.participants > 0 ? 'В эфире' : 'Свободна'}</span>
+                      <button type="button" className="button button-secondary room-join" onClick={() => onJoinRequest(room)} disabled={full} aria-label={`Войти в комнату ${room.name}`}>
                         {full ? 'Заполнена' : 'Войти'} {!full && <ArrowRight size={18} />}
                       </button>
                     </article>
@@ -118,12 +137,15 @@ export function RoomsScreen({ session, onJoin, onLogout }: RoomsScreenProps) {
             <p>Комната появится в общем списке сразу после создания.</p>
             <form onSubmit={submit}>
               <label>Название комнаты
-                <input value={name} onChange={(event) => setName(event.target.value)} placeholder="Например, Вечерний джем" maxLength={80} required />
+                <input value={name} onChange={(event) => setName(event.target.value)} placeholder="Например, Вечерний джем" maxLength={80} required disabled={creating} />
               </label>
               <label className="range-label">
                 <span>Максимум участников <strong>{maxParticipants}</strong></span>
-                <input type="range" min={2} max={16} step={1} value={maxParticipants} onChange={(event) => setMaxParticipants(Number(event.target.value))} />
+                <input type="range" min={2} max={16} step={1} value={maxParticipants} onChange={(event) => setMaxParticipants(Number(event.target.value))} disabled={creating} />
                 <span className="range-scale"><small>2</small><small>16</small></span>
+              </label>
+              <label>Пароль комнаты <span className="optional">необязательно</span>
+                <input type="password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Оставьте пустым для открытой комнаты" autoComplete="new-password" maxLength={128} disabled={creating} />
               </label>
               <button className="button button-primary button-wide" type="submit" disabled={creating || !name.trim()}>
                 <Plus size={19} />{creating ? 'Создаём…' : 'Создать и войти'}

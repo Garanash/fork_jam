@@ -34,6 +34,25 @@ pub struct UserProfile {
     pub display_name: String,
     /// Провайдер, через которого создан аккаунт (local/google/yandex/vk).
     pub provider: AuthProvider,
+    #[serde(default)]
+    pub nickname: String,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+}
+
+/// Обновление редактируемых полей профиля. Username не изменяется.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateProfileRequest {
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub nickname: Option<String>,
+}
+
+/// Одноразовый grant из web OAuth callback.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthExchangeRequest {
+    pub grant: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

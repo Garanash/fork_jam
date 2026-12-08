@@ -49,6 +49,7 @@ async function joinRoom(page: Page, name: string) {
   const card = page.locator('.room-card').filter({ hasText: name })
   await expect(card).toBeVisible()
   await card.getByRole('button', { name: `Войти в комнату ${name}` }).click()
+  await page.getByRole('button', { name: 'Войти в репетицию' }).click()
   await expect(page.locator('.studio-room-title')).toContainText(name)
   await expect(page.locator('.connection-pill')).toContainText('В сети')
 }
@@ -68,6 +69,7 @@ test('два пользователя: комната, чат, микрофон,
   await a.page.screenshot({ path: 'test-results/rooms-desktop.png', fullPage: true })
   await a.page.getByLabel('Название комнаты').fill(roomName)
   await a.page.getByRole('button', { name: 'Создать и войти' }).click()
+  await a.page.getByRole('button', { name: 'Войти в репетицию' }).click()
   await expect(a.page.locator('.studio-room-title')).toContainText(roomName)
   await expect(a.page.locator('.connection-pill')).toContainText('В сети')
 

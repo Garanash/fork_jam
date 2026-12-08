@@ -81,11 +81,17 @@ label { display: grid; gap: 7px; color: var(--text-primary); font-size: 13px; fo
 /* Список комнат */
 .rooms-page { min-height: 100dvh; background: var(--surface-page); }
 .topbar { min-height: 72px; display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 12px clamp(18px, 4vw, 56px); background: var(--surface-panel); border-bottom: 1px solid var(--fj-ink-700); }
-.account-area { display: flex; align-items: center; gap: 16px; }
-.server-pill { display: inline-flex; align-items: center; gap: 8px; padding: 7px 11px; color: var(--text-secondary); background: var(--surface-card); border: 1px solid var(--fj-ink-700); border-radius: 20px; font-size: 11px; }
+.account-area { display: flex; align-items: center; justify-content: flex-end; gap: 10px; min-width: 0; }
+.server-pill { display: inline-flex; align-items: center; gap: 8px; padding: 7px 11px; color: var(--text-secondary); background: var(--surface-card); border: 1px solid var(--fj-ink-700); border-radius: 20px; font-size: 11px; white-space: nowrap; }
 .server-pill.offline { color: var(--fj-danger); border-color: var(--fj-danger); }
-.account-name { display: flex; align-items: center; gap: 9px; font-size: 13px; font-weight: 700; }
-.avatar { width: 34px; height: 34px; display: grid; place-items: center; color: #fff; background: var(--fj-violet); border-radius: 50%; }
+.account-name { min-height: 44px; display: flex; align-items: center; gap: 9px; min-width: 0; padding: 4px 7px; color: var(--text-primary); background: transparent; border-radius: 9px; font-size: 13px; font-weight: 700; text-align: left; transition: background-color 160ms ease; }
+button.account-name:hover { background: var(--surface-control); }
+.account-copy { min-width: 0; display: grid; line-height: 1.25; }
+.account-copy strong, .account-copy small { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.account-copy small { margin-top: 3px; color: var(--text-secondary); font-size: 11px; font-weight: 500; }
+.avatar { width: 34px; height: 34px; display: grid; place-items: center; flex: 0 0 34px; overflow: hidden; color: #fff; background: var(--fj-violet); border-radius: 50%; font-size: 12px; font-weight: 800; }
+.avatar img { width: 100%; height: 100%; object-fit: cover; }
+.avatar [data-slot="avatar-fallback"] { color: #fff; background: var(--fj-violet); }
 .rooms-content { width: min(1440px, 100%); margin: 0 auto; padding: clamp(26px, 4vw, 52px); }
 .rooms-heading { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; margin-bottom: 32px; }
 .rooms-heading h1 { margin-top: 10px; font-size: clamp(30px, 4vw, 42px); letter-spacing: -1.4px; }
@@ -135,8 +141,9 @@ label { display: grid; gap: 7px; color: var(--text-primary); font-size: 13px; fo
   .topbar { padding: 10px 14px; }
   .brand-edition { display: none; }
   .brand-word { font-size: 18px; }
-  .account-name { font-size: 0; gap: 0; }
-  .account-area { gap: 7px; }
+  .account-copy { display: none; }
+  .account-name { padding: 4px; }
+  .account-area { gap: 5px; }
   .rooms-content { padding: 24px 16px; }
   .rooms-heading { align-items: flex-start; }
   .rooms-heading .button { width: 44px; padding: 0; font-size: 0; gap: 0; }
@@ -179,7 +186,7 @@ label { display: grid; gap: 7px; color: var(--text-primary); font-size: 13px; fo
 .participant-name strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
 .participant-name small { color: var(--text-secondary); font-size: 10px; }
 .danger-icon { color: var(--fj-danger); }
-.network-note { position: absolute; left: 12px; right: 12px; bottom: 12px; display: flex; align-items: flex-start; gap: 8px; padding: 11px; color: var(--text-secondary); background: var(--surface-panel); border-radius: 8px; font-size: 10px; line-height: 1.5; }
+.network-note { position: static; display: flex; align-items: flex-start; gap: 8px; margin: auto 12px 12px; padding: 11px; color: var(--text-secondary); background: var(--surface-panel); border-radius: 8px; font-size: 10px; line-height: 1.5; }
 .network-note svg { flex: 0 0 auto; margin-top: 1px; color: var(--status-live); }
 .network-copy { min-width: 0; display: grid; gap: 3px; }
 .audio-stats { color: var(--text-primary); font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -245,6 +252,7 @@ label { display: grid; gap: 7px; color: var(--text-primary); font-size: 13px; fo
 
 @media (max-width: 800px) {
   .studio-topbar { grid-template-columns: 1fr auto; }
+  .studio-topbar .topbar-context { display: none; }
   .studio-room-title { display: none; }
   .connection-pill { display: none; }
   .studio-actions .button { width: 44px; padding: 0; }
@@ -269,4 +277,105 @@ label { display: grid; gap: 7px; color: var(--text-primary); font-size: 13px; fo
   .participant-list { grid-template-columns: 1fr; }
   .video-grid { grid-template-columns: 1fr; }
   .looper-controls .button { flex: 1; }
+}
+
+
+/* Общий аккаунт и состояния загрузки */
+.topbar-brand { min-width: 0; }
+.brand-home { padding: 0; color: inherit; background: transparent; border-radius: 8px; text-align: left; }
+.topbar-context { min-width: 0; }
+.form-message.success { display: flex; align-items: center; gap: 8px; color: var(--status-live); background: color-mix(in oklch, var(--status-live) 9%, var(--surface-card)); border: 1px solid color-mix(in oklch, var(--status-live) 30%, transparent); }
+.form-message.success svg { flex: 0 0 auto; }
+.link-message { display: flex; align-items: center; gap: 9px; margin-bottom: 20px; color: var(--text-secondary); background: var(--surface-card); border: 1px solid var(--fj-ink-700); }
+.link-message .icon-button { width: 34px; height: 34px; flex-basis: 34px; margin: -5px -5px -5px auto; }
+.spinner { width: 24px; height: 24px; display: inline-block; flex: 0 0 auto; border: 2px solid var(--fj-ink-700); border-top-color: var(--fj-violet-hover); border-radius: 50%; animation: spin 900ms linear infinite; }
+.app-loading { min-height: 100dvh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; padding: 24px; background: var(--surface-page); text-align: center; }
+.app-loading h1 { font-size: clamp(24px, 4vw, 34px); }
+.app-loading p { max-width: 520px; color: var(--text-secondary); }
+.oauth-progress { min-height: 210px; display: flex; align-items: center; justify-content: center; gap: 12px; color: var(--text-secondary); font-size: 14px; }
+.oauth-button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+/* Диалог подключения */
+.join-dialog { color: var(--text-primary); background: var(--surface-card); border: 1px solid var(--fj-ink-700); border-radius: 16px; box-shadow: 0 24px 70px rgb(0 0 0 / 0.4); }
+.join-dialog [data-slot="dialog-header"] { text-align: left; }
+.join-dialog [data-slot="dialog-title"] { padding-right: 12px; font-size: 22px; line-height: 1.3; }
+.join-dialog [data-slot="dialog-description"] { color: var(--text-secondary); line-height: 1.6; }
+.dialog-symbol { width: 50px; height: 50px; display: grid; place-items: center; margin-bottom: 8px; color: var(--fj-violet-hover); background: color-mix(in oklch, var(--fj-violet) 12%, var(--surface-control)); border-radius: 12px; }
+.join-form { display: grid; gap: 18px; }
+.dialog-actions { display: flex; justify-content: flex-end; gap: 10px; }
+
+/* Личный кабинет */
+.profile-page { min-height: 100dvh; background: var(--surface-page); }
+.profile-content { width: min(1180px, 100%); margin: 0 auto; padding: clamp(28px, 4vw, 52px); }
+.profile-heading { max-width: 720px; margin-bottom: 30px; }
+.profile-heading h1 { margin-top: 10px; font-size: clamp(30px, 4vw, 42px); letter-spacing: -1.4px; }
+.profile-heading p { margin-top: 10px; color: var(--text-secondary); line-height: 1.65; }
+.profile-grid { display: grid; grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr); gap: 24px; align-items: start; }
+.profile-panel, .invitations-panel { padding: 24px; background: var(--surface-card); border: 1px solid var(--fj-ink-700); border-radius: 14px; }
+.profile-identity { display: flex; align-items: center; gap: 15px; }
+.profile-avatar { width: 64px; height: 64px; flex-basis: 64px; font-size: 20px; }
+.profile-identity h2 { overflow-wrap: anywhere; font-size: 20px; }
+.profile-identity p { margin-top: 4px; color: var(--text-secondary); font-size: 13px; }
+.profile-meta { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 22px 0; padding: 16px 0; border-top: 1px solid var(--fj-ink-700); border-bottom: 1px solid var(--fj-ink-700); }
+.profile-meta div { min-width: 0; }
+.profile-meta dt { color: var(--text-secondary); font-size: 11px; }
+.profile-meta dd { margin: 4px 0 0; overflow: hidden; text-overflow: ellipsis; color: var(--text-primary); font-size: 13px; text-transform: capitalize; }
+.profile-form { display: grid; gap: 18px; }
+.profile-form .field-hint { margin-top: 0; line-height: 1.5; }
+.profile-form .button { justify-self: start; }
+.nickname-field { position: relative; display: block; }
+.nickname-field > svg { position: absolute; z-index: 1; top: 14px; left: 13px; color: var(--text-secondary); pointer-events: none; }
+.nickname-field input { padding-left: 41px; }
+.invitations-panel .section-title-row { min-height: 44px; }
+.invitations-empty { min-height: 260px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 24px; color: var(--fj-violet-hover); text-align: center; }
+.invitations-empty h3 { color: var(--text-primary); font-size: 16px; }
+.invitations-empty p { max-width: 360px; color: var(--text-secondary); font-size: 13px; }
+.invitation-list { display: grid; gap: 10px; }
+.invitation-card { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 16px; background: var(--surface-panel); border: 1px solid var(--fj-ink-700); border-radius: 10px; }
+.invitation-card h3 { overflow-wrap: anywhere; font-size: 14px; }
+.invitation-card p { margin-top: 4px; color: var(--text-secondary); font-size: 11px; }
+.invitation-card .button { grid-column: 1 / -1; justify-self: start; }
+.invitation-status { color: var(--text-secondary); font-size: 11px; }
+.invitation-status.pending { color: var(--status-live); }
+
+/* Ссылка и приглашения в студии */
+.studio-notices { width: min(1800px, 100%); margin: 0 auto; padding: 0 16px; }
+.studio-notices:not(:empty) { padding-top: 12px; }
+.studio-notices .form-message { font-size: 12px; overflow-wrap: anywhere; }
+.participants-panel { display: flex; flex-direction: column; }
+.participant-list { flex: 1; min-height: 0; overflow-y: auto; }
+.invite-form { margin: 0 12px 12px; padding-top: 13px; border-top: 1px solid var(--fj-ink-700); }
+.invite-form > label { display: flex; align-items: center; gap: 7px; font-size: 11px; }
+.invite-input-row { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) 44px; gap: 5px; margin-top: 8px; }
+.invite-input-row input { min-width: 0; min-height: 44px; padding-left: 28px; font-size: 12px; }
+.invite-prefix { position: absolute; z-index: 1; top: 10px; left: 11px; color: var(--text-secondary); font-size: 14px; pointer-events: none; }
+.invite-status { margin-top: 8px; font-size: 10px; line-height: 1.5; overflow-wrap: anywhere; }
+.invite-status.success { color: var(--status-live); }
+.invite-status.error { color: var(--fj-danger); }
+
+@media (max-width: 1300px) {
+  .copy-link-button { width: 44px; padding: 0; }
+  .copy-link-button span { display: none; }
+}
+
+@media (max-width: 900px) {
+  .profile-grid { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 800px) {
+  .profile-content { padding: 26px 16px; }
+  .profile-panel, .invitations-panel { padding: 20px; }
+  .studio-notices { padding-left: 10px; padding-right: 10px; }
+  .invite-form { padding-bottom: 4px; }
+  .participant-list { max-height: 230px; }
+}
+
+@media (max-width: 600px) {
+  .studio-topbar .brand-word { display: none; }
+  .studio-topbar .brand-lockup img { width: 38px; height: 38px; }
+  .studio-actions { gap: 5px; }
+  .dialog-actions { flex-direction: column-reverse; }
+  .dialog-actions .button { width: 100%; }
+  .profile-meta { grid-template-columns: 1fr; }
+  .profile-form .button { width: 100%; }
 }

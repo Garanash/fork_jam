@@ -4,13 +4,17 @@ export interface UserProfile {
   id: string
   username: string
   display_name: string
-  provider: 'local' | 'google' | 'yandex' | 'vk'
+  provider: string
+  nickname: string
+  avatar_url?: string | null
 }
 
-export interface Session {
+export interface AuthResponse {
   token: string
   user: UserProfile
 }
+
+export type Session = AuthResponse
 
 export interface RoomInfo {
   id: string
@@ -18,6 +22,19 @@ export interface RoomInfo {
   owner: string
   participants: number
   max_participants: number
+  password_protected: boolean
+}
+
+export interface CreateRoomRequest {
+  name: string
+  max_participants: number
+  password?: string | null
+}
+
+export interface Invitation {
+  id?: string
+  room: RoomInfo
+  status: string
 }
 
 export interface Participant {
@@ -29,6 +46,17 @@ export interface Participant {
 
 interface ApiErrorBody {
   error?: string
+  detail?: string
+}
+
+export class ApiError extends Error {
+  readonly status: number
+
+  constructor(message: string, status: number) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
 }
 
 export async function apiFetch<T>(
@@ -52,23 +80,27 @@ export async function apiFetch<T>(
     }
   }
   if (!response.ok) {
-    const message = typeof body === 'object' && body !== null && 'error' in body
-      ? String((body as ApiErrorBody).error)
+    const message = typeof body === 'object' && body !== null
+      ? 'error' in body
+        ? String((body as ApiErrorBody).error)
+        : 'detail' in body
+          ? String((body as ApiErrorBody).detail)
+          : `Ошибка сервера (${response.status})`
       : `Ошибка сервера (${response.status})`
-    throw new Error(message)
+    throw new ApiError(message, response.status)
   }
   return body as T
 }
 
 export function login(username: string, password: string) {
-  return apiFetch<Session>('/auth/login', {
+  return apiFetch<AuthResponse>('/auth/login', {
     method: 'POST',
     body: JSON.stringify({ username, password }),
   })
 }
 
 export function register(username: string, password: string, displayName: string) {
-  return apiFetch<Session>('/auth/register', {
+  return apiFetch<AuthResponse>('/auth/register', {
     method: 'POST',
     body: JSON.stringify({
       username,
@@ -78,44 +110,69 @@ export function register(username: string, password: string, displayName: string
   })
 }
 
-export async function validateToken(token: string): Promise<Session> {
-  await apiFetch<unknown>('/rooms', {}, token)
-  const payload = token.split('.')[1]
-  if (!payload) throw new Error('Токен имеет неверный формат')
-  try {
-    const normalized = payload.replace(/-/g, '+').replace(/_/g, '/')
-    const bytes = Uint8Array.from(atob(normalized), (char) => char.charCodeAt(0))
-    const claims = JSON.parse(new TextDecoder().decode(bytes)) as {
-      sub: string
-      username: string
-    }
-    return {
-      token,
-      user: {
-        id: claims.sub,
-        username: claims.username,
-        display_name: claims.username,
-        provider: 'local',
-      },
-    }
-  } catch {
-    throw new Error('Не удалось прочитать токен')
-  }
+export function getMe(token: string) {
+  return apiFetch<UserProfile>('/auth/me', {}, token)
+}
+
+export function exchangeOAuthGrant(grant: string) {
+  return apiFetch<AuthResponse>('/auth/oauth/exchange', {
+    method: 'POST',
+    body: JSON.stringify({ grant }),
+  })
 }
 
 export function oauthUrl(provider: 'google' | 'yandex' | 'vk') {
-  return `${API_URL}/auth/oauth/${provider}/start`
+  const url = new URL(`${API_URL}/auth/oauth/${provider}/start`)
+  url.searchParams.set('client', 'web')
+  return url.toString()
+}
+
+export function updateProfile(token: string, displayName: string, nickname: string) {
+  return apiFetch<UserProfile>('/profile', {
+    method: 'PATCH',
+    body: JSON.stringify({ display_name: displayName, nickname }),
+  }, token)
 }
 
 export function listRooms(token: string) {
   return apiFetch<RoomInfo[]>('/rooms', {}, token)
 }
 
-export function createRoom(token: string, name: string, maxParticipants: number) {
+export function getRoom(token: string, roomId: string) {
+  return apiFetch<RoomInfo>(`/rooms/${encodeURIComponent(roomId)}`, {}, token)
+}
+
+export function createRoom(token: string, request: CreateRoomRequest) {
   return apiFetch<RoomInfo>('/rooms', {
     method: 'POST',
-    body: JSON.stringify({ name, max_participants: maxParticipants }),
+    body: JSON.stringify(request),
   }, token)
+}
+
+export function joinRoom(token: string, roomId: string, password?: string) {
+  return apiFetch<RoomInfo | null>(`/rooms/${encodeURIComponent(roomId)}/join`, {
+    method: 'POST',
+    body: JSON.stringify(password ? { password } : {}),
+  }, token)
+}
+
+export function inviteToRoom(token: string, roomId: string, nickname: string) {
+  return apiFetch<unknown>(`/rooms/${encodeURIComponent(roomId)}/invitations`, {
+    method: 'POST',
+    body: JSON.stringify({ nickname }),
+  }, token)
+}
+
+export function listInvitations(token: string) {
+  return apiFetch<Invitation[]>('/invitations', {}, token)
+}
+
+export function isRoomOwner(room: RoomInfo, user: UserProfile) {
+  return room.owner === user.id || room.owner === user.username || room.owner === user.nickname
+}
+
+export function publicRoomUrl(roomId: string) {
+  return `${window.location.origin}/?room=${encodeURIComponent(roomId)}`
 }
 
 export function roomSocketUrl(roomId: string, token: string) {

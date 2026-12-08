@@ -47,10 +47,13 @@ pub async fn ws_handler(
         .get(&room_id)
         .map(|r| Arc::clone(r.value()))
         .ok_or_else(|| AppError::not_found("комната не найдена"))?;
+    crate::rooms::authorize_ws(&state, &room, user_id).await?;
 
     let display_name = row.display_name.clone();
     let media_port = state.config.media_port;
-    Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, room, user_id, display_name, media_port)))
+    Ok(ws.on_upgrade(move |socket| {
+        handle_socket(socket, state, room, user_id, display_name, media_port)
+    }))
 }
 
 async fn handle_socket(
@@ -62,8 +65,7 @@ async fn handle_socket(
     media_port: u16,
 ) {
     // Повторный вход: вытесняем старую сессию этого пользователя.
-    if room.participants.len() >= room.max_participants
-        && !room.participants.contains_key(&user_id)
+    if room.participants.len() >= room.max_participants && !room.participants.contains_key(&user_id)
     {
         let mut socket = socket;
         let _ = send_json(
@@ -103,11 +105,15 @@ async fn handle_socket(
             .collect(),
     };
     if sender
-        .send(Message::Text(serde_json::to_string(&welcome).unwrap().into()))
+        .send(Message::Text(
+            serde_json::to_string(&welcome).unwrap().into(),
+        ))
         .await
         .is_err()
         || sender
-            .send(Message::Text(serde_json::to_string(&snapshot).unwrap().into()))
+            .send(Message::Text(
+                serde_json::to_string(&snapshot).unwrap().into(),
+            ))
             .await
             .is_err()
     {
@@ -215,10 +221,7 @@ fn handle_client_msg(
     }
 }
 
-async fn send_json(
-    socket: &mut WebSocket,
-    msg: &ServerMsg,
-) -> Result<(), axum::Error> {
+async fn send_json(socket: &mut WebSocket, msg: &ServerMsg) -> Result<(), axum::Error> {
     socket
         .send(Message::Text(serde_json::to_string(msg).unwrap().into()))
         .await

@@ -7,8 +7,10 @@
 use std::time::{Duration, Instant};
 
 use axum::extract::{Path, Query, State};
-use axum::response::{Html, IntoResponse, Redirect};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::Json;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use jam_core::OAuthExchangeRequest;
 use rand_core::{OsRng, RngCore};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -20,12 +22,20 @@ use crate::error::AppError;
 use crate::AppState;
 
 const STATE_TTL: Duration = Duration::from_secs(600);
+const GRANT_TTL: Duration = Duration::from_secs(60);
 
 /// Состояние одной OAuth-попытки. Для VK ID дополнительно хранит PKCE verifier.
 pub struct OauthState {
     provider: String,
     created_at: Instant,
     vk_code_verifier: Option<String>,
+    pub web: bool,
+}
+
+/// Право один раз получить JWT в web flow. Сам JWT здесь не хранится.
+pub struct OauthGrant {
+    user_id: String,
+    created_at: Instant,
 }
 
 fn validate_provider(provider: &str) -> Result<(), AppError> {
@@ -48,10 +58,16 @@ fn creds<'a>(state: &'a AppState, provider: &str) -> Result<&'a OauthCreds, AppE
     })
 }
 
-/// GET /auth/oauth/{provider}/start
+#[derive(Deserialize)]
+pub struct StartQuery {
+    pub client: Option<String>,
+}
+
+/// GET /auth/oauth/{provider}/start?client=web
 pub async fn start(
     State(state): State<AppState>,
     Path(provider): Path<String>,
+    Query(query): Query<StartQuery>,
 ) -> Result<Redirect, AppError> {
     validate_provider(&provider)?;
     let creds = creds(&state, &provider)?;
@@ -76,6 +92,7 @@ pub async fn start(
             provider: provider.clone(),
             created_at: Instant::now(),
             vk_code_verifier,
+            web: query.client.as_deref() == Some("web"),
         },
     );
 
@@ -135,7 +152,7 @@ pub async fn callback(
     State(state): State<AppState>,
     Path(provider): Path<String>,
     Query(mut q): Query<CallbackQuery>,
-) -> Result<impl IntoResponse, AppError> {
+) -> Result<Response, AppError> {
     validate_provider(&provider)?;
 
     // VK ID для Web возвращает payload с URL-encoded JSON; прямую query-форму
@@ -188,7 +205,7 @@ pub async fn callback(
     let redirect_uri = state.config.redirect_uri(&provider);
 
     // Обмен кода на access_token + получение профиля.
-    let (oauth_id, display_name) = match provider.as_str() {
+    let (oauth_id, display_name, avatar_url) = match provider.as_str() {
         "google" => {
             let token: TokenResp = client
                 .post("https://oauth2.googleapis.com/token")
@@ -224,7 +241,7 @@ pub async fn callback(
                 .name
                 .or(info.email)
                 .unwrap_or_else(|| format!("google-{}", info.sub));
-            (info.sub, name)
+            (info.sub, name, info.picture)
         }
         "yandex" => {
             let token: TokenResp = client
@@ -262,7 +279,8 @@ pub async fn callback(
                 .or(info.real_name)
                 .or(info.login)
                 .unwrap_or_else(|| format!("yandex-{}", info.id));
-            (info.id, name)
+            // В уже используемом ответе нет проверенного URL аватара.
+            (info.id, name, None)
         }
         "vk" => {
             let code_verifier = oauth_attempt
@@ -348,15 +366,26 @@ pub async fn callback(
             } else {
                 user.user_id
             };
-            (oauth_id, name)
+            // Не угадываем URL аватара по непроверенным полям VK ID.
+            (oauth_id, name, None)
         }
         _ => unreachable!(),
     };
 
     // Поиск или создание пользователя по (provider, oauth_id).
     let row = match db::find_by_oauth(&state.db, &provider, &oauth_id).await? {
-        Some(row) => row,
+        Some(row) => {
+            db::update_oauth_profile(&state.db, &row.id, &display_name, avatar_url.as_deref())
+                .await?;
+            UserRow {
+                display_name,
+                avatar_url,
+                ..row
+            }
+        }
         None => {
+            let nickname =
+                db::generate_unique_nickname(&state.db, &format!("{provider}_{oauth_id}")).await?;
             let row = UserRow {
                 id: uuid::Uuid::new_v4().to_string(),
                 username: format!("{provider}:{oauth_id}"),
@@ -364,6 +393,8 @@ pub async fn callback(
                 password_hash: None,
                 provider: provider.clone(),
                 oauth_id: Some(oauth_id.clone()),
+                nickname,
+                avatar_url,
             };
             db::insert_user(&state.db, &row).await?;
             tracing::info!(provider = %provider, name = %display_name, "создан OAuth-пользователь");
@@ -371,9 +402,48 @@ pub async fn callback(
         }
     };
 
-    let resp = auth::auth_response(&state, &row)?;
     tracing::info!(provider = %provider, user = %row.username, "успешный OAuth-вход");
-    Ok(Html(success_page(&resp.user.display_name, &resp.token)))
+    if oauth_attempt.web {
+        let grant = issue_web_grant(&state, &row.id);
+        return Ok(Redirect::temporary(&format!("/#oauth={grant}")).into_response());
+    }
+
+    // Legacy desktop flow намеренно сохранён без изменений для старых клиентов.
+    let resp = auth::auth_response(&state, &row)?;
+    Ok(Html(success_page(&resp.user.display_name, &resp.token)).into_response())
+}
+
+pub fn issue_web_grant(state: &AppState, user_id: &str) -> String {
+    let mut random = [0_u8; 32];
+    OsRng.fill_bytes(&mut random);
+    let grant = URL_SAFE_NO_PAD.encode(random);
+    state.oauth_grants.insert(
+        grant.clone(),
+        OauthGrant {
+            user_id: user_id.to_string(),
+            created_at: Instant::now(),
+        },
+    );
+    grant
+}
+
+/// POST /auth/oauth/exchange — атомарно изымает grant, поэтому повтор невозможен.
+pub async fn exchange(
+    State(state): State<AppState>,
+    Json(req): Json<OAuthExchangeRequest>,
+) -> Result<Json<jam_core::AuthResponse>, AppError> {
+    let grant = match state.oauth_grants.remove(&req.grant) {
+        Some((_, grant)) if grant.created_at.elapsed() < GRANT_TTL => grant,
+        _ => {
+            return Err(AppError::unauthorized(
+                "недействительный, истёкший или уже использованный grant",
+            ))
+        }
+    };
+    let row = db::find_by_id(&state.db, &grant.user_id)
+        .await?
+        .ok_or_else(|| AppError::unauthorized("пользователь не найден"))?;
+    Ok(Json(auth::auth_response(&state, &row)?))
 }
 
 /// HTML-страница для десктопного flow: крупно JWT и имя, просьба скопировать в приложение.
@@ -449,6 +519,7 @@ struct GoogleUserInfo {
     sub: String,
     name: Option<String>,
     email: Option<String>,
+    picture: Option<String>,
 }
 
 #[derive(Deserialize)]

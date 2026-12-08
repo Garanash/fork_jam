@@ -1,13 +1,17 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
-import { Camera, CameraOff, Circle, Disc3, Download, LogOut, MessageSquare, Mic, MicOff, Music2, Pause, Play, Radio, Send, Square, Trash2, Upload, Users, Volume2 } from 'lucide-react'
-import { roomSocketUrl, type Participant, type RoomInfo, type Session } from '@/lib/api'
+import { Camera, CameraOff, Check, Circle, Copy, Disc3, Download, LogOut, MessageSquare, Mic, MicOff, Music2, Pause, Play, Radio, Send, Square, Trash2, Upload, UserPlus, Users, Volume2 } from 'lucide-react'
+import { AccountHeader } from '@/components/AccountHeader'
+import { inviteToRoom, isRoomOwner, publicRoomUrl, roomSocketUrl, type Participant, type RoomInfo, type Session } from '@/lib/api'
 import { StudioMedia, type AudioNetworkStats, type LoopState } from '@/lib/media'
 
 interface StudioScreenProps {
   session: Session
   room: RoomInfo
   onLeave: () => void
+  onHome: () => void
+  onProfile: () => void
+  onLogout: () => void
 }
 
 interface ChatMessage {
@@ -41,7 +45,7 @@ const initialPads: Pad[] = [
   ...Array.from({ length: 4 }, () => ({ name: '', volume: 0.8 })),
 ]
 
-export function StudioScreen({ session, room: initialRoom, onLeave }: StudioScreenProps) {
+export function StudioScreen({ session, room: initialRoom, onLeave, onHome, onProfile, onLogout }: StudioScreenProps) {
   const [room, setRoom] = useState(initialRoom)
   const [participants, setParticipants] = useState<Participant[]>([])
   const [selfId, setSelfId] = useState('')
@@ -63,6 +67,10 @@ export function StudioScreen({ session, room: initialRoom, onLeave }: StudioScre
   const [audioStats, setAudioStats] = useState<AudioNetworkStats>({ sent: 0, received: 0, decodedScheduled: 0 })
   const [loop, setLoop] = useState<LoopState>({ status: 'empty', position: 0, duration: 0, source: 'input' })
   const [loopSource, setLoopSource] = useState<'input' | 'bus'>('input')
+  const [copyStatus, setCopyStatus] = useState('')
+  const [inviteNickname, setInviteNickname] = useState('')
+  const [inviting, setInviting] = useState(false)
+  const [inviteStatus, setInviteStatus] = useState<{ kind: 'success' | 'error'; text: string } | null>(null)
 
   const wsRef = useRef<WebSocket | null>(null)
   const mediaRef = useRef<StudioMedia | null>(null)
@@ -255,22 +263,69 @@ export function StudioScreen({ session, room: initialRoom, onLeave }: StudioScre
     onLeave()
   }
 
+  async function copyRoomLink() {
+    const link = publicRoomUrl(room.id)
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(link)
+      } else {
+        const field = document.createElement('textarea')
+        field.value = link
+        field.style.position = 'fixed'
+        field.style.opacity = '0'
+        document.body.appendChild(field)
+        field.select()
+        const copied = document.execCommand('copy')
+        field.remove()
+        if (!copied) throw new Error('copy failed')
+      }
+      setCopyStatus('Ссылка скопирована')
+    } catch {
+      setCopyStatus(`Не удалось скопировать автоматически. Ссылка: ${link}`)
+    }
+  }
+
+  async function invite(event: FormEvent) {
+    event.preventDefault()
+    const nickname = inviteNickname.trim()
+    if (!/^[A-Za-z0-9_]{3,32}$/.test(nickname)) {
+      setInviteStatus({ kind: 'error', text: 'Введите никнейм: 3–32 латинские буквы, цифры или _.' })
+      return
+    }
+    setInviting(true)
+    setInviteStatus(null)
+    try {
+      await inviteToRoom(session.token, room.id, nickname)
+      setInviteStatus({ kind: 'success', text: `Приглашение отправлено пользователю @${nickname}.` })
+      setInviteNickname('')
+    } catch (reason) {
+      setInviteStatus({ kind: 'error', text: reason instanceof Error ? reason.message : 'Не удалось отправить приглашение' })
+    } finally {
+      setInviting(false)
+    }
+  }
+
   const remoteParticipants = participants.filter((p) => p.user_id !== selfId)
 
   return (
     <main className="studio-page">
-      <header className="topbar studio-topbar">
-        <div className="brand-lockup">
-          <img src={`${import.meta.env.BASE_URL}emblem.png`} alt="fork_jam" />
-          <span className="brand-word">fork_jam</span>
-        </div>
-        <div className="studio-room-title"><span className="section-kicker"><Radio size={14} /> РЕПЕТИЦИЯ</span><h1>{room.name}</h1></div>
-        <div className="studio-actions">
+      <AccountHeader
+        user={session.user}
+        onHome={onHome}
+        onProfile={onProfile}
+        onLogout={onLogout}
+        className="studio-topbar"
+        context={<div className="studio-room-title"><span className="section-kicker"><Radio size={14} /> РЕПЕТИЦИЯ</span><h1>{room.name}</h1></div>}
+        actions={<div className="studio-actions">
           <span className={`connection-pill ${connection}`}><span className="status-dot" />{connection === 'online' ? 'В сети' : connection === 'connecting' ? 'Подключение' : 'Отключено'}</span>
+          <button type="button" className="button button-secondary copy-link-button" onClick={() => void copyRoomLink()}><Copy size={18} /><span>Копировать ссылку</span></button>
           <button type="button" className="button button-secondary" onClick={leave}><LogOut size={18} /><span>Покинуть</span></button>
-        </div>
-      </header>
+        </div>}
+      />
 
+      <div className="studio-notices" aria-live="polite">
+        {copyStatus && <div className="form-message success" role="status"><Check size={16} />{copyStatus}</div>}
+      </div>
       {error && <div className="studio-error form-message error" role="alert">{error}<button type="button" className="icon-button" onClick={() => setError('')} aria-label="Закрыть ошибку">×</button></div>}
 
       <div className="studio-layout">
@@ -285,6 +340,17 @@ export function StudioScreen({ session, room: initialRoom, onLeave }: StudioScre
               </div>
             ))}
           </div>
+          {isRoomOwner(room, session.user) && (
+            <form className="invite-form" onSubmit={invite} noValidate>
+              <label htmlFor="invite-nickname"><UserPlus size={16} />Пригласить по @нику</label>
+              <div className="invite-input-row">
+                <span className="invite-prefix" aria-hidden="true">@</span>
+                <input id="invite-nickname" aria-label="Никнейм приглашаемого" value={inviteNickname} onChange={(event) => { setInviteNickname(event.target.value.replace(/@/g, '')); setInviteStatus(null) }} placeholder="nickname" pattern="[A-Za-z0-9_]{3,32}" minLength={3} maxLength={32} autoCapitalize="none" autoCorrect="off" spellCheck={false} required disabled={inviting} />
+                <button type="submit" className="icon-button" disabled={inviting || !inviteNickname.trim()} aria-label="Отправить приглашение" title="Отправить приглашение"><Send size={17} /></button>
+              </div>
+              {inviteStatus && <p className={`invite-status ${inviteStatus.kind}`} role={inviteStatus.kind === 'error' ? 'alert' : 'status'}>{inviteStatus.text}</p>}
+            </form>
+          )}
           <div
             className="network-note"
             data-audio-sent={audioStats.sent}

@@ -64,11 +64,33 @@ pub struct RoomInfo {
     pub owner: crate::UserId,
     pub participants: usize,
     pub max_participants: usize,
+    #[serde(default)]
+    pub password_protected: bool,
 }
 
 /// Запрос создания комнаты (REST POST /rooms).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateRoomRequest {
     pub name: String,
+    #[serde(default)]
     pub max_participants: Option<usize>,
+    #[serde(default)]
+    pub password: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JoinRoomRequest {
+    #[serde(default)]
+    pub password: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateInvitationRequest {
+    pub nickname: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InvitationInfo {
+    pub room: RoomInfo,
+    pub status: String,
 }

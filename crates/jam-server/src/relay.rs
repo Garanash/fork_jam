@@ -40,6 +40,14 @@ pub async fn run(media_port: u16, rooms: RoomStore, table: RelayTable) -> anyhow
 
         match pkt.kind {
             MediaKind::Hello => {
+                // Нельзя зарегистрировать адрес без активного управляющего WS.
+                let is_active = rooms
+                    .get(&pkt.room_id)
+                    .is_some_and(|room| room.participants.contains_key(&pkt.user_id));
+                if !is_active {
+                    tracing::trace!(%src, room_id = %pkt.room_id, user_id = %pkt.user_id, "Hello постороннего участника отброшен");
+                    continue;
+                }
                 // Регистрация/обновление адреса клиента (и keepalive).
                 let key = (pkt.room_id, pkt.user_id);
                 if table.get(&key).map(|a| *a) != Some(src) {
@@ -48,6 +56,12 @@ pub async fn run(media_port: u16, rooms: RoomStore, table: RelayTable) -> anyhow
                 }
             }
             MediaKind::Audio | MediaKind::Video => {
+                // Медиа принимается только с адреса, зарегистрированного через Hello.
+                let key = (pkt.room_id, pkt.user_id);
+                if table.get(&key).map(|address| *address) != Some(src) {
+                    tracing::trace!(%src, room_id = %pkt.room_id, user_id = %pkt.user_id, "медиа с незарегистрированного UDP-адреса отброшено");
+                    continue;
+                }
                 // Fan-out сырых байтов всем известным участникам комнаты,
                 // кроме отправителя. Без перекодирования — zero-copy ретрансляция.
                 // Адреса сначала собираем в Vec, чтобы не держать блокировку

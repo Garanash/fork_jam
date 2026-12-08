@@ -8,7 +8,9 @@ use axum::extract::State;
 use axum::http::request::Parts;
 use axum::http::{header::AUTHORIZATION, StatusCode};
 use axum::Json;
-use jam_core::{AuthProvider, AuthResponse, LoginRequest, RegisterRequest, UserProfile};
+use jam_core::{
+    AuthProvider, AuthResponse, LoginRequest, RegisterRequest, UpdateProfileRequest, UserProfile,
+};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 
@@ -65,6 +67,8 @@ pub fn profile_from_row(row: &UserRow) -> Result<UserProfile, AppError> {
         username: row.username.clone(),
         display_name: row.display_name.clone(),
         provider: provider_from_str(&row.provider),
+        nickname: row.nickname.clone(),
+        avatar_url: row.avatar_url.clone(),
     })
 }
 
@@ -108,7 +112,7 @@ pub fn auth_response(state: &AppState, row: &UserRow) -> Result<AuthResponse, Ap
     })
 }
 
-fn hash_password(password: &str) -> Result<String, AppError> {
+pub(crate) fn hash_password(password: &str) -> Result<String, AppError> {
     let salt = SaltString::generate(&mut OsRng);
     Argon2::default()
         .hash_password(password.as_bytes(), &salt)
@@ -116,7 +120,7 @@ fn hash_password(password: &str) -> Result<String, AppError> {
         .map_err(|e| AppError::internal(format!("argon2: {e}")))
 }
 
-fn verify_password(password: &str, hash: &str) -> bool {
+pub(crate) fn verify_password(password: &str, hash: &str) -> bool {
     let parsed = match PasswordHash::new(hash) {
         Ok(p) => p,
         Err(_) => return false,
@@ -133,15 +137,17 @@ pub async fn register(
 ) -> Result<(StatusCode, Json<AuthResponse>), AppError> {
     let username = req.username.trim();
     if username.is_empty() || username.len() > 64 {
-        return Err(AppError::bad_request(
-            "username обязателен (1..64 символа)",
-        ));
+        return Err(AppError::bad_request("username обязателен (1..64 символа)"));
     }
     if req.password.len() < 6 {
-        return Err(AppError::bad_request("пароль должен быть не короче 6 символов"));
+        return Err(AppError::bad_request(
+            "пароль должен быть не короче 6 символов",
+        ));
     }
     if db::find_by_username(&state.db, username).await?.is_some() {
-        return Err(AppError::conflict("пользователь с таким username уже существует"));
+        return Err(AppError::conflict(
+            "пользователь с таким username уже существует",
+        ));
     }
 
     let display_name = req
@@ -152,6 +158,7 @@ pub async fn register(
         .unwrap_or(username)
         .to_string();
 
+    let nickname = db::generate_unique_nickname(&state.db, username).await?;
     let row = UserRow {
         id: uuid::Uuid::new_v4().to_string(),
         username: username.to_string(),
@@ -159,6 +166,8 @@ pub async fn register(
         password_hash: Some(hash_password(&req.password)?),
         provider: provider_to_str(AuthProvider::Local).to_string(),
         oauth_id: None,
+        nickname,
+        avatar_url: None,
     };
     db::insert_user(&state.db, &row).await?;
 
@@ -176,10 +185,9 @@ pub async fn login(
     let row = db::find_by_username(&state.db, req.username.trim())
         .await?
         .ok_or_else(invalid)?;
-    let hash = row
-        .password_hash
-        .as_deref()
-        .ok_or_else(|| AppError::unauthorized("этот аккаунт создан через OAuth — войдите через провайдера"))?;
+    let hash = row.password_hash.as_deref().ok_or_else(|| {
+        AppError::unauthorized("этот аккаунт создан через OAuth — войдите через провайдера")
+    })?;
     if !verify_password(&req.password, hash) {
         return Err(invalid());
     }
@@ -187,15 +195,81 @@ pub async fn login(
     Ok(Json(auth_response(&state, &row)?))
 }
 
+/// GET /auth/me — актуальный профиль, а не снимок полей из JWT.
+pub async fn me(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> Result<Json<UserProfile>, AppError> {
+    let row = db::find_by_id(&state.db, &user.id.to_string())
+        .await?
+        .ok_or_else(|| AppError::unauthorized("пользователь не найден"))?;
+    Ok(Json(profile_from_row(&row)?))
+}
+
+/// PATCH /profile — меняет только display_name и nickname.
+pub async fn update_profile(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<UpdateProfileRequest>,
+) -> Result<Json<UserProfile>, AppError> {
+    let mut row = db::find_by_id(&state.db, &user.id.to_string())
+        .await?
+        .ok_or_else(|| AppError::unauthorized("пользователь не найден"))?;
+
+    let display_name = match req.display_name {
+        Some(value) => {
+            let value = value.trim();
+            if value.is_empty() || value.len() > 128 {
+                return Err(AppError::bad_request(
+                    "display_name обязателен (1..128 символов)",
+                ));
+            }
+            value.to_string()
+        }
+        None => row.display_name.clone(),
+    };
+    let nickname = match req.nickname {
+        Some(value) => db::normalize_nickname(&value).ok_or_else(|| {
+            AppError::bad_request("nickname должен соответствовать ^[A-Za-z0-9_]{3,32}$")
+        })?,
+        None => row.nickname.clone(),
+    };
+
+    if let Some(existing) = db::find_by_nickname(&state.db, &nickname).await? {
+        if existing.id != row.id {
+            return Err(AppError::conflict("этот nickname уже занят"));
+        }
+    }
+    if let Err(error) = db::update_profile(&state.db, &row.id, &display_name, &nickname).await {
+        if error
+            .downcast_ref::<sqlx::Error>()
+            .and_then(sqlx::Error::as_database_error)
+            .is_some_and(|error| error.is_unique_violation())
+        {
+            return Err(AppError::conflict("этот nickname уже занят"));
+        }
+        return Err(AppError::internal(error));
+    }
+
+    row.display_name = display_name;
+    row.nickname = nickname;
+    Ok(Json(profile_from_row(&row)?))
+}
+
 impl FromRequestParts<AppState> for AuthUser {
     type Rejection = AppError;
 
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
         let header = parts
             .headers
             .get(AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| AppError::unauthorized("требуется заголовок Authorization: Bearer <token>"))?;
+            .ok_or_else(|| {
+                AppError::unauthorized("требуется заголовок Authorization: Bearer <token>")
+            })?;
         let token = header
             .strip_prefix("Bearer ")
             .ok_or_else(|| AppError::unauthorized("ожидается схема Bearer"))?;

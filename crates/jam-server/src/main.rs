@@ -15,7 +15,7 @@ mod ws;
 
 use std::sync::Arc;
 
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::Router;
 use dashmap::DashMap;
 use tower_http::cors::CorsLayer;
@@ -32,6 +32,8 @@ pub struct AppState {
     pub rooms: RoomStore,
     /// Одноразовые OAuth state с временем создания и PKCE-данными VK ID.
     pub oauth_states: Arc<DashMap<String, oauth::OauthState>>,
+    /// Одноразовые web grants, TTL 60 секунд.
+    pub oauth_grants: Arc<DashMap<String, oauth::OauthGrant>>,
     pub relay: RelayTable,
     pub http: reqwest::Client,
 }
@@ -59,11 +61,13 @@ async fn main() -> anyhow::Result<()> {
 
     let pool = db::init(&config.db_path).await?;
 
+    let rooms = rooms::load(&pool).await?;
     let state = AppState {
         config: Arc::new(config),
         db: pool,
-        rooms: RoomStore::default(),
+        rooms,
         oauth_states: Arc::new(DashMap::new()),
+        oauth_grants: Arc::new(DashMap::new()),
         relay: RelayTable::default(),
         http: reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(15))
@@ -82,20 +86,34 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    let app = Router::new()
-        .route("/auth/register", post(auth::register))
-        .route("/auth/login", post(auth::login))
-        .route("/auth/oauth/{provider}/start", get(oauth::start))
-        .route("/auth/oauth/{provider}/callback", get(oauth::callback))
-        .route("/rooms", get(rooms::list_rooms).post(rooms::create_room))
-        .route("/ws/room/{id}", get(ws::ws_handler))
-        .route("/ws/media/{id}", get(media_ws::ws_handler))
-        // Веб-клиент использует Bearer-токены, а не cookies; разрешаем запросы с localhost.
-        .layer(CorsLayer::permissive())
-        .with_state(state.clone());
+    let app = app(state.clone());
 
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", state.config.http_port)).await?;
     tracing::info!(port = state.config.http_port, "HTTP слушает");
     axum::serve(listener, app).await?;
     Ok(())
 }
+
+fn app(state: AppState) -> Router {
+    Router::new()
+        .route("/auth/register", post(auth::register))
+        .route("/auth/login", post(auth::login))
+        .route("/auth/me", get(auth::me))
+        .route("/auth/oauth/exchange", post(oauth::exchange))
+        .route("/auth/oauth/{provider}/start", get(oauth::start))
+        .route("/auth/oauth/{provider}/callback", get(oauth::callback))
+        .route("/profile", patch(auth::update_profile))
+        .route("/rooms", get(rooms::list_rooms).post(rooms::create_room))
+        .route("/rooms/{id}", get(rooms::get_room_info))
+        .route("/rooms/{id}/join", post(rooms::join_room))
+        .route("/rooms/{id}/invitations", post(rooms::create_invitation))
+        .route("/invitations", get(rooms::list_invitations))
+        .route("/ws/room/{id}", get(ws::ws_handler))
+        .route("/ws/media/{id}", get(media_ws::ws_handler))
+        // Веб-клиент использует Bearer-токены, а не cookies; разрешаем запросы с localhost.
+        .layer(CorsLayer::permissive())
+        .with_state(state)
+}
+
+#[cfg(test)]
+mod tests;

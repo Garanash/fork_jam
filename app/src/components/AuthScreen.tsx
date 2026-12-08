@@ -1,33 +1,31 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
-import { Eye, EyeOff, KeyRound, LogIn, Music2, Radio, ShieldCheck, UserPlus, Zap } from 'lucide-react'
-import { login, oauthUrl, register, validateToken, type Session } from '@/lib/api'
+import { Eye, EyeOff, LogIn, Music2, Radio, ShieldCheck, UserPlus, Zap } from 'lucide-react'
+import { login, oauthUrl, register, type Session } from '@/lib/api'
 
 interface AuthScreenProps {
   onAuthenticated: (session: Session) => void
+  oauthPending?: boolean
+  initialError?: string
 }
 
 const asset = (name: string) => `${import.meta.env.BASE_URL}${name}`
 
-export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
-  const [tab, setTab] = useState<'password' | 'token'>('password')
+export function AuthScreen({ onAuthenticated, oauthPending = false, initialError = '' }: AuthScreenProps) {
   const [username, setUsername] = useState('')
   const [displayName, setDisplayName] = useState('')
   const [password, setPassword] = useState('')
-  const [token, setToken] = useState('')
   const [showPassword, setShowPassword] = useState(false)
-  const [busy, setBusy] = useState<'login' | 'register' | 'token' | null>(null)
+  const [busy, setBusy] = useState<'login' | 'register' | null>(null)
   const [error, setError] = useState('')
 
-  async function run(action: 'login' | 'register' | 'token') {
+  async function run(action: 'login' | 'register') {
     setError('')
     setBusy(action)
     try {
       const session = action === 'login'
         ? await login(username.trim(), password)
-        : action === 'register'
-          ? await register(username.trim(), password, displayName.trim())
-          : await validateToken(token.trim())
+        : await register(username.trim(), password, displayName.trim())
       onAuthenticated(session)
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Не удалось выполнить вход')
@@ -38,12 +36,11 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
 
   function submit(event: FormEvent) {
     event.preventDefault()
-    if (tab === 'token') {
-      if (token.trim()) void run('token')
-    } else if (username.trim() && password) {
-      void run('login')
-    }
+    if (username.trim() && password) void run('login')
   }
+
+  const disabled = busy !== null || oauthPending
+  const visibleError = error || initialError
 
   return (
     <main className="auth-layout">
@@ -69,60 +66,47 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
         <div className="auth-panel">
           <div className="auth-panel-heading">
             <span className="auth-mobile-logo"><img src={asset('emblem.png')} alt="" /> fork_jam</span>
-            <h2>С возвращением</h2>
-            <p>Войдите в студию или создайте аккаунт</p>
+            <h2>{oauthPending ? 'Завершаем вход' : 'С возвращением'}</h2>
+            <p>{oauthPending ? 'Проверяем данные провайдера, это займёт несколько секунд' : 'Войдите в студию или создайте аккаунт'}</p>
           </div>
 
-          <div className="segmented" role="tablist" aria-label="Способ входа">
-            <button type="button" role="tab" aria-selected={tab === 'password'} className={tab === 'password' ? 'active' : ''} onClick={() => { setTab('password'); setError('') }}>Логин и пароль</button>
-            <button type="button" role="tab" aria-selected={tab === 'token'} className={tab === 'token' ? 'active' : ''} onClick={() => { setTab('token'); setError('') }}>По токену</button>
-          </div>
-
-          <form onSubmit={submit} className="auth-form">
-            {tab === 'password' ? (
-              <>
+          {oauthPending ? (
+            <div className="oauth-progress" role="status"><span className="spinner" />Безопасно получаем ваш профиль…</div>
+          ) : (
+            <>
+              <form onSubmit={submit} className="auth-form">
                 <label>Логин
-                  <input autoComplete="username" value={username} onChange={(event) => setUsername(event.target.value)} placeholder="Ваш логин" minLength={1} maxLength={64} required />
+                  <input autoComplete="username" value={username} onChange={(event) => setUsername(event.target.value)} placeholder="Ваш логин" minLength={1} maxLength={64} required disabled={disabled} />
                 </label>
                 <label>Отображаемое имя <span className="optional">для регистрации</span>
-                  <input autoComplete="nickname" value={displayName} onChange={(event) => setDisplayName(event.target.value)} placeholder="Например, Алексей" maxLength={64} />
+                  <input autoComplete="nickname" value={displayName} onChange={(event) => setDisplayName(event.target.value)} placeholder="Например, Алексей" maxLength={64} disabled={disabled} />
                 </label>
                 <label>Пароль
                   <span className="password-field">
-                    <input type={showPassword ? 'text' : 'password'} autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Ваш пароль" required />
-                    <button type="button" className="icon-button" aria-label={showPassword ? 'Скрыть пароль' : 'Показать пароль'} onClick={() => setShowPassword((value) => !value)}>{showPassword ? <EyeOff size={19} /> : <Eye size={19} />}</button>
+                    <input type={showPassword ? 'text' : 'password'} autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Ваш пароль" required disabled={disabled} />
+                    <button type="button" className="icon-button" aria-label={showPassword ? 'Скрыть пароль' : 'Показать пароль'} onClick={() => setShowPassword((value) => !value)} disabled={disabled}>{showPassword ? <EyeOff size={19} /> : <Eye size={19} />}</button>
                   </span>
                 </label>
-                <button className="button button-primary button-wide" type="submit" disabled={busy !== null || !username.trim() || !password}>
+                <button className="button button-primary button-wide" type="submit" disabled={disabled || !username.trim() || !password}>
                   <LogIn size={19} />{busy === 'login' ? 'Входим…' : 'Войти'}
                 </button>
-                <button className="button button-secondary button-wide" type="button" disabled={busy !== null || !username.trim() || !password} onClick={() => void run('register')}>
+                <button className="button button-secondary button-wide" type="button" disabled={disabled || !username.trim() || !password} onClick={() => void run('register')}>
                   <UserPlus size={19} />{busy === 'register' ? 'Создаём…' : 'Создать аккаунт'}
                 </button>
-              </>
-            ) : (
-              <>
-                <label>Токен доступа
-                  <textarea value={token} onChange={(event) => setToken(event.target.value)} placeholder="Вставьте JWT после входа через провайдера" rows={5} required />
-                </label>
-                <p className="field-hint">После OAuth откроется страница с токеном. Скопируйте его сюда.</p>
-                <button className="button button-primary button-wide" type="submit" disabled={busy !== null || !token.trim()}>
-                  <KeyRound size={19} />{busy === 'token' ? 'Проверяем…' : 'Войти по токену'}
-                </button>
-              </>
-            )}
-          </form>
+              </form>
 
-          <div className="auth-divider"><span>или продолжить через</span></div>
-          <div className="oauth-row">
-            {(['google', 'yandex', 'vk'] as const).map((provider) => (
-              <button key={provider} type="button" className="oauth-button" onClick={() => window.open(oauthUrl(provider), '_blank', 'noopener,noreferrer')} aria-label={`Войти через ${provider === 'vk' ? 'ВКонтакте' : provider === 'yandex' ? 'Яндекс' : 'Google'}`}>
-                <img src={asset(`${provider}.png`)} alt="" />
-                <span>{provider === 'vk' ? 'VK' : provider === 'yandex' ? 'Яндекс' : 'Google'}</span>
-              </button>
-            ))}
-          </div>
-          {error && <div className="form-message error" role="alert">{error}</div>}
+              <div className="auth-divider"><span>или продолжить через</span></div>
+              <div className="oauth-row">
+                {(['google', 'yandex', 'vk'] as const).map((provider) => (
+                  <button key={provider} type="button" className="oauth-button" disabled={disabled} onClick={() => window.location.assign(oauthUrl(provider))} aria-label={`Войти через ${provider === 'vk' ? 'ВКонтакте' : provider === 'yandex' ? 'Яндекс' : 'Google'}`}>
+                    <img src={asset(`${provider}.png`)} alt="" />
+                    <span>{provider === 'vk' ? 'VK' : provider === 'yandex' ? 'Яндекс' : 'Google'}</span>
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+          {visibleError && <div className="form-message error" role="alert">{visibleError}</div>}
           <p className="auth-legal">Продолжая, вы соглашаетесь с правилами использования сервиса.</p>
         </div>
       </section>

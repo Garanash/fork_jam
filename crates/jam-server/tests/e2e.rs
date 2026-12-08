@@ -68,7 +68,11 @@ async fn register(client: &reqwest::Client, username: &str) -> (String, jam_core
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), reqwest::StatusCode::CREATED, "register {username}");
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::CREATED,
+        "register {username}"
+    );
     let auth: jam_core::AuthResponse = resp.json().await.unwrap();
     assert!(!auth.token.is_empty());
     (auth.token, auth.user)
@@ -101,6 +105,7 @@ async fn e2e_two_users_room_chat_and_audio_relay() {
         .json(&CreateRoomRequest {
             name: "Репетиция".into(),
             max_participants: Some(8),
+            password: None,
         })
         .send()
         .await
@@ -122,7 +127,10 @@ async fn e2e_two_users_room_chat_and_audio_relay() {
 
     // 3. Оба входят по WS.
     let ws_url = |token: &str| {
-        format!("ws://127.0.0.1:{HTTP_PORT}/ws/room/{}?token={token}", room.id)
+        format!(
+            "ws://127.0.0.1:{HTTP_PORT}/ws/room/{}?token={token}",
+            room.id
+        )
     };
     let (mut ws_a, _) = timeout(T, tokio_tungstenite::connect_async(ws_url(&token_a)))
         .await
@@ -135,7 +143,12 @@ async fn e2e_two_users_room_chat_and_audio_relay() {
 
     // Читаем сообщения, пока не получим Welcome; возвращаем media_port.
     async fn read_welcome(
-        ws: &mut (impl StreamExt<Item = Result<tokio_tungstenite::tungstenite::Message, tokio_tungstenite::tungstenite::Error>> + Unpin),
+        ws: &mut (impl StreamExt<
+            Item = Result<
+                tokio_tungstenite::tungstenite::Message,
+                tokio_tungstenite::tungstenite::Error,
+            >,
+        > + Unpin),
     ) -> u16 {
         loop {
             let msg = timeout(T, ws.next()).await.unwrap().unwrap().unwrap();
@@ -201,8 +214,14 @@ async fn e2e_two_users_room_chat_and_audio_relay() {
     let auth_b: jam_core::AuthResponse = login_b.json().await.unwrap();
     let user_b_id = auth_b.user.id;
 
-    udp_a.send_to(&hello(user_a.id).encode(), &relay).await.unwrap();
-    udp_b.send_to(&hello(user_b_id).encode(), &relay).await.unwrap();
+    udp_a
+        .send_to(&hello(user_a.id).encode(), &relay)
+        .await
+        .unwrap();
+    udp_b
+        .send_to(&hello(user_b_id).encode(), &relay)
+        .await
+        .unwrap();
     // Даём релею обработать Hello.
     sleep(Duration::from_millis(300)).await;
 
@@ -244,7 +263,10 @@ async fn e2e_two_users_room_chat_and_audio_relay() {
             let msg = ws_a.next().await.unwrap().unwrap();
             if let tokio_tungstenite::tungstenite::Message::Text(text) = msg {
                 let parsed: ServerMsg = serde_json::from_str(&text).unwrap();
-                if let ServerMsg::Chat { text, from_name, .. } = parsed {
+                if let ServerMsg::Chat {
+                    text, from_name, ..
+                } = parsed
+                {
                     assert_eq!(text, "Привет, репетируем!");
                     assert_eq!(from_name, "bob-e2e");
                     return;
@@ -321,5 +343,38 @@ async fn e2e_two_users_room_chat_and_audio_relay() {
             assert_eq!(response.status().as_u16(), 403);
         }
         other => panic!("неожиданная ошибка подключения постороннего: {other}"),
+    }
+
+    // В защищённой комнате посторонний не может открыть ни управляющий, ни медиа WS.
+    let protected = client
+        .post(format!("http://127.0.0.1:{HTTP_PORT}/rooms"))
+        .bearer_auth(&token_a)
+        .json(&CreateRoomRequest {
+            name: "Закрытая репетиция".into(),
+            max_participants: None,
+            password: Some("room-secret".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(protected.status(), reqwest::StatusCode::CREATED);
+    let protected: RoomInfo = protected.json().await.unwrap();
+    assert!(protected.password_protected);
+
+    for path in ["room", "media"] {
+        let url = format!(
+            "ws://127.0.0.1:{HTTP_PORT}/ws/{path}/{}?token={outsider_token}",
+            protected.id
+        );
+        let error = match tokio_tungstenite::connect_async(url).await {
+            Err(error) => error,
+            Ok(_) => panic!("посторонний пользователь смог открыть {path} WebSocket"),
+        };
+        match error {
+            tokio_tungstenite::tungstenite::Error::Http(response) => {
+                assert_eq!(response.status().as_u16(), 403);
+            }
+            other => panic!("неожиданная ошибка подключения постороннего: {other}"),
+        }
     }
 }
