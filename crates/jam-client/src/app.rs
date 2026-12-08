@@ -42,7 +42,7 @@ mod theme {
 }
 
 /// Основной сервер (Москва).
-const MAIN_SERVER_URL: &str = "http://127.0.0.1:8080";
+const MAIN_SERVER_URL: &str = "http://94.29.45.182:8080";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -147,7 +147,7 @@ impl JamApp {
         let screen = if has_token { Screen::Rooms } else { Screen::Login };
         if has_token {
             net.send(NetCmd::RestoreSession {
-                server: settings.server_url.clone(),
+                server: MAIN_SERVER_URL.to_string(),
                 token: settings.token.clone(),
             });
             net.send(NetCmd::ListRooms);
@@ -608,6 +608,15 @@ impl JamApp {
         );
     }
 
+    /// Актуальный адрес сервера: «Москва» или пользовательский.
+    fn server_url(&self) -> String {
+        if self.server_custom {
+            self.settings.server_url.clone()
+        } else {
+            MAIN_SERVER_URL.to_string()
+        }
+    }
+
     /// Цветной кружок статуса (шрифтовых глифов ●/■ в egui нет — рисуем).
     fn status_dot(ui: &mut egui::Ui, color: egui::Color32) {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
@@ -785,7 +794,7 @@ impl JamApp {
                                 self.settings.save();
                                 self.status = "Вход…".to_string();
                                 self.net.send(NetCmd::Login {
-                                    server: self.settings.server_url.clone(),
+                                    server: self.server_url(),
                                     username: self.username.clone(),
                                     password: self.password.clone(),
                                 });
@@ -802,7 +811,7 @@ impl JamApp {
                                 self.settings.save();
                                 self.status = "Регистрация…".to_string();
                                 self.net.send(NetCmd::Register {
-                                    server: self.settings.server_url.clone(),
+                                    server: self.server_url(),
                                     username: self.username.clone(),
                                     password: self.password.clone(),
                                 });
@@ -836,7 +845,7 @@ impl JamApp {
                                 } else {
                                     self.status = "Проверка токена…".to_string();
                                     self.net.send(NetCmd::LoginWithToken {
-                                        server: self.settings.server_url.clone(),
+                                        server: self.server_url(),
                                         token,
                                     });
                                 }
@@ -862,7 +871,7 @@ impl JamApp {
                             ) {
                                 let url = format!(
                                     "{}/auth/oauth/{id}/start",
-                                    self.settings.server_url.trim_end_matches('/')
+                                    self.server_url().trim_end_matches('/').to_string()
                                 );
                                 match open::that(&url) {
                                     Ok(()) => {

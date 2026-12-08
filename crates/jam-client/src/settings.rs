@@ -22,7 +22,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            server_url: "http://127.0.0.1:8080".to_string(),
+            server_url: "http://94.29.45.182:8080".to_string(),
             username: String::new(),
             token: String::new(),
             input_device: None,
