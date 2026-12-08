@@ -1,0 +1,95 @@
+//! jam-server — сервер JamSpace (онлайн-репетиции музыкантов).
+//!
+//! HTTP (REST + WebSocket) на порту JAM_HTTP_PORT (8080),
+//! UDP медиа-релей на порту JAM_MEDIA_PORT (9000).
+
+mod auth;
+mod config;
+mod db;
+mod error;
+mod oauth;
+mod relay;
+mod rooms;
+mod ws;
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::routing::{get, post};
+use axum::Router;
+use dashmap::DashMap;
+
+use crate::config::Config;
+use crate::relay::RelayTable;
+use crate::rooms::RoomStore;
+
+/// Разделяемое состояние приложения.
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Arc<Config>,
+    pub db: sqlx::SqlitePool,
+    pub rooms: RoomStore,
+    /// Одноразовые OAuth state -> (provider, момент создания).
+    pub oauth_states: Arc<DashMap<String, (String, Instant)>>,
+    pub relay: RelayTable,
+    pub http: reqwest::Client,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "jam_server=info".into()),
+        )
+        .init();
+
+    let config = Config::from_env();
+    tracing::info!(
+        http_port = config.http_port,
+        media_port = config.media_port,
+        db = %config.db_path,
+        public_url = %config.public_url,
+        "запуск jam-server"
+    );
+
+    let pool = db::init(&config.db_path).await?;
+
+    let state = AppState {
+        config: Arc::new(config),
+        db: pool,
+        rooms: RoomStore::default(),
+        oauth_states: Arc::new(DashMap::new()),
+        relay: RelayTable::default(),
+        http: reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()?,
+    };
+
+    // UDP медиа-релей — фоновой задачей, живёт всё время работы сервера.
+    {
+        let rooms = state.rooms.clone();
+        let table = state.relay.clone();
+        let port = state.config.media_port;
+        tokio::spawn(async move {
+            if let Err(e) = relay::run(port, rooms, table).await {
+                tracing::error!(error = %e, "UDP медиа-релей завершился с ошибкой");
+            }
+        });
+    }
+
+    let app = Router::new()
+        .route("/auth/register", post(auth::register))
+        .route("/auth/login", post(auth::login))
+        .route("/auth/oauth/{provider}/start", get(oauth::start))
+        .route("/auth/oauth/{provider}/callback", get(oauth::callback))
+        .route("/rooms", get(rooms::list_rooms).post(rooms::create_room))
+        .route("/ws/room/{id}", get(ws::ws_handler))
+        .with_state(state.clone());
+
+    let listener =
+        tokio::net::TcpListener::bind(("0.0.0.0", state.config.http_port)).await?;
+    tracing::info!(port = state.config.http_port, "HTTP слушает");
+    axum::serve(listener, app).await?;
+    Ok(())
+}

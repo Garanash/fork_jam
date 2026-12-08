@@ -1,0 +1,47 @@
+[package]
+name = "jam-client"
+description = "Десктопный клиент fork_jam (онлайн-репетиции): eframe UI, REST/WS/UDP сеть, семплер, лупер, видео"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "fork_jam"
+path = "src/main.rs"
+
+[features]
+default = ["video", "mp3"]
+# Камера через nokhwa (MSMF на Windows). Без видео: --no-default-features --features mp3
+video = ["dep:nokhwa"]
+# Декод MP3 для семплера через symphonia. WAV (hound) работает всегда.
+mp3 = ["dep:symphonia"]
+
+[dependencies]
+jam-core = { workspace = true }
+jam-audio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+bytes = { workspace = true }
+
+# UI (без wgpu: wgpu-hal 30 конфликтует с windows-core 0.62; glow-бэкенд достаточен)
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
+rfd = "0.18"
+
+# Сеть
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "webpki-roots"] }
+tokio-tungstenite = "0.30"
+futures-util = "0.3"
+
+# Медиа
+image = "0.25"
+hound = "3.5"
+nokhwa = { version = "0.10", optional = true, default-features = false, features = ["input-msmf", "decoding", "serialize"] }
+symphonia = { version = "0.6", optional = true, default-features = false, features = ["mp3"] }
+
+# Прочее
+open = "5"
+toml = "1"

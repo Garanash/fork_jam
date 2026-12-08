@@ -1,0 +1,68 @@
+//! UDP медиа-релей: один сокет, минимум копирований, fan-out по комнате.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use dashmap::DashMap;
+use jam_core::packet::{MediaKind, MediaPacket};
+use tokio::net::UdpSocket;
+
+use crate::rooms::RoomStore;
+
+/// Таблица релея: (room_id, user_id) -> UDP-адрес клиента.
+/// Заполняется по Hello-пакетам клиентов.
+pub type RelayTable = Arc<DashMap<(jam_core::RoomId, jam_core::UserId), SocketAddr>>;
+
+/// Запустить UDP-релей на порту `media_port`. Работает бесконечно; ошибки
+/// отдельных пакетов только логируются (релей не должен падать из-за мусора).
+pub async fn run(media_port: u16, rooms: RoomStore, table: RelayTable) -> anyhow::Result<()> {
+    let socket = UdpSocket::bind(("0.0.0.0", media_port)).await?;
+    tracing::info!(port = media_port, "UDP медиа-релей слушает");
+
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let (n, src) = socket.recv_from(&mut buf).await?;
+        let raw = &buf[..n];
+
+        let pkt = match MediaPacket::decode(raw) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::trace!(%src, error = %e, "отброшен битый UDP-пакет");
+                continue;
+            }
+        };
+
+        // Комната должна существовать — иначе пакет не релеим.
+        if !rooms.contains_key(&pkt.room_id) {
+            tracing::trace!(%src, room_id = %pkt.room_id, "пакет для несуществующей комнаты");
+            continue;
+        }
+
+        match pkt.kind {
+            MediaKind::Hello => {
+                // Регистрация/обновление адреса клиента (и keepalive).
+                let key = (pkt.room_id, pkt.user_id);
+                if table.get(&key).map(|a| *a) != Some(src) {
+                    table.insert(key, src);
+                    tracing::debug!(%src, room_id = %pkt.room_id, user_id = %pkt.user_id, "зарегистрирован UDP-адрес");
+                }
+            }
+            MediaKind::Audio | MediaKind::Video => {
+                // Fan-out сырых байтов всем известным участникам комнаты,
+                // кроме отправителя. Без перекодирования — zero-copy ретрансляция.
+                // Адреса сначала собираем в Vec, чтобы не держать блокировку
+                // шарда DashMap через await.
+                let targets: Vec<SocketAddr> = table
+                    .iter()
+                    .filter(|e| e.key().0 == pkt.room_id && e.key().1 != pkt.user_id)
+                    .map(|e| *e.value())
+                    .collect();
+                for dst in targets {
+                    if let Err(e) = socket.send_to(raw, dst).await {
+                        tracing::trace!(%dst, error = %e, "ошибка пересылки UDP-пакета");
+                    }
+                }
+            }
+        }
+    }
+}

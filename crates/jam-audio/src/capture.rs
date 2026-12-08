@@ -1,0 +1,339 @@
+//! Тракт захвата: cpal input → lock-free ring → поток кодирования → Opus → tx.
+//!
+//! В RT-колбэке cpal только конвертация сэмплов в f32 и push в lock-free
+//! ring buffer (без аллокаций и локов). Вся обработка — маппинг каналов,
+//! ресемплинг в 48 кГц, gain/mute, подмес локального PCM, кодирование Opus —
+//! выполняется в отдельном потоке `jam-capture`.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use anyhow::Context;
+use bytes::Bytes;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{BufferSize, SampleFormat, SampleRate, SizedSample, StreamConfig};
+use ringbuf::{HeapConsumer, HeapProducer, HeapRb};
+use tokio::sync::mpsc::UnboundedSender;
+
+use jam_core::{FRAME_SIZE, SAMPLE_RATE};
+
+use crate::resample::RateConverter;
+use crate::{AudioError, SendSyncStream, Shared, FRAME_SAMPLES, LOCAL_RING, MONITOR_RING};
+
+/// Ёмкость кольца захвата: с запасом на до 8 каналов ≈ 1 с.
+const CAPTURE_RING: usize = SAMPLE_RATE as usize * 8;
+/// Желаемый размер буфера устройства (сэмплов на канал) = 10 мс при 48 кГц.
+const DESIRED_BUFFER: u32 = 480;
+
+pub struct CaptureHandle {
+    pub stop: Arc<AtomicBool>,
+    pub stream: SendSyncStream,
+    pub worker: JoinHandle<()>,
+}
+
+/// Запустить захват с указанного (или дефолтного) устройства.
+pub fn start(
+    host: &cpal::Host,
+    device_name: Option<&str>,
+    shared: Arc<Shared>,
+    tx: UnboundedSender<Bytes>,
+) -> anyhow::Result<CaptureHandle> {
+    let device = find_input_device(host, device_name)?;
+    let dname = device.name().unwrap_or_else(|_| "<unknown>".into());
+
+    let default_sc = device.default_input_config()?;
+    let chosen = choose_supported_config(&device)
+        .unwrap_or_else(|| (default_sc.config(), default_sc.sample_format()));
+
+    // Кандидаты: желаемый конфиг с маленьким буфером → желаемый с дефолтным
+    // буфером → дефолтный конфиг устройства (с ресемплингом).
+    let mut candidates: Vec<(StreamConfig, SampleFormat)> = Vec::with_capacity(3);
+    let mut fixed = chosen.0.clone();
+    fixed.buffer_size = BufferSize::Fixed(DESIRED_BUFFER);
+    candidates.push((fixed, chosen.1));
+    candidates.push(chosen);
+    candidates.push((default_sc.config(), default_sc.sample_format()));
+
+    let mut last_err: Option<AudioError> = None;
+    let mut built: Option<((cpal::Stream, HeapConsumer<f32>), StreamConfig)> = None;
+    for (cfg, fmt) in candidates {
+        match try_build(&device, &cfg, fmt) {
+            Ok(pair) => {
+                built = Some((pair, cfg));
+                break;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, buffer = ?cfg.buffer_size, "input stream build failed, retrying");
+                last_err = Some(e);
+            }
+        }
+    }
+    let ((stream, cons), cfg) = built.ok_or_else(|| {
+        anyhow::anyhow!(
+            "не удалось открыть вход '{dname}': {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "неизвестная ошибка".into())
+        )
+    })?;
+
+    // Свежие кольца: монитор собственного входа и локальный PCM в отправку.
+    let (monitor_prod, monitor_cons) = HeapRb::<f32>::new(MONITOR_RING).split();
+    let (local_prod, local_cons) = HeapRb::<f32>::new(LOCAL_RING).split();
+    shared.playback.lock().monitor_cons = monitor_cons;
+    *shared.local_capture_prod.lock() = local_prod;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker = {
+        let stop = stop.clone();
+        let shared = shared.clone();
+        let dev_channels = cfg.channels as usize;
+        let dev_rate = cfg.sample_rate.0;
+        std::thread::Builder::new()
+            .name("jam-capture".into())
+            .spawn(move || {
+                worker_loop(
+                    cons,
+                    monitor_prod,
+                    local_cons,
+                    dev_channels,
+                    dev_rate,
+                    shared,
+                    tx,
+                    stop,
+                );
+            })
+            .context("не удалось запустить поток кодирования")?
+    };
+
+    stream.play()?;
+    tracing::info!(
+        device = %dname,
+        rate = cfg.sample_rate.0,
+        channels = cfg.channels,
+        buffer = ?cfg.buffer_size,
+        "capture started"
+    );
+    Ok(CaptureHandle {
+        stop,
+        stream: SendSyncStream(stream),
+        worker,
+    })
+}
+
+fn find_input_device(host: &cpal::Host, name: Option<&str>) -> Result<cpal::Device, AudioError> {
+    match name {
+        Some(want) => host
+            .input_devices()?
+            .find(|d| d.name().map(|n| n == want).unwrap_or(false))
+            .ok_or_else(|| AudioError::DeviceNotFound(want.to_string())),
+        None => host
+            .default_input_device()
+            .ok_or(AudioError::NoDefaultDevice("input")),
+    }
+}
+
+/// Ищем конфигурацию 2ch @ 48 кГц среди поддерживаемых; если нет — None
+/// (тогда берём дефолтную и ресемплим/мапим сами).
+fn choose_supported_config(device: &cpal::Device) -> Option<(StreamConfig, SampleFormat)> {
+    let mut ranges: Vec<_> = device.supported_input_configs().ok()?.collect();
+    // Сначала ровно 2 канала, затем остальные по возрастанию числа каналов.
+    ranges.sort_by_key(|r| (r.channels() != 2, r.channels()));
+    ranges
+        .iter()
+        .find(|r| r.min_sample_rate().0 <= SAMPLE_RATE && SAMPLE_RATE <= r.max_sample_rate().0)
+        .map(|r| {
+            let sc = r.with_sample_rate(SampleRate(SAMPLE_RATE));
+            (sc.config(), sc.sample_format())
+        })
+}
+
+fn try_build(
+    device: &cpal::Device,
+    cfg: &StreamConfig,
+    fmt: SampleFormat,
+) -> Result<(cpal::Stream, HeapConsumer<f32>), AudioError> {
+    let (prod, cons) = HeapRb::<f32>::new(CAPTURE_RING).split();
+    let stream = match fmt {
+        SampleFormat::F32 => build_typed::<f32>(device, cfg, prod)?,
+        SampleFormat::I16 => build_typed::<i16>(device, cfg, prod)?,
+        SampleFormat::U16 => build_typed::<u16>(device, cfg, prod)?,
+        other => return Err(AudioError::UnsupportedFormat(format!("{other:?}"))),
+    };
+    Ok((stream, cons))
+}
+
+/// RT-колбэк: только конвертация в f32 и push в lock-free ring.
+fn build_typed<T>(
+    device: &cpal::Device,
+    cfg: &StreamConfig,
+    mut prod: HeapProducer<f32>,
+) -> Result<cpal::Stream, cpal::BuildStreamError>
+where
+    T: SizedSample,
+    f32: cpal::FromSample<T>,
+{
+    let mut overflows = 0u64;
+    device.build_input_stream(
+        cfg,
+        move |data: &[T], _: &cpal::InputCallbackInfo| {
+            for &s in data {
+                if prod.push(s.to_sample::<f32>()).is_err() {
+                    overflows += 1;
+                    if overflows % 1000 == 1 {
+                        tracing::warn!(overflows, "capture ring overflow, данные теряются");
+                    }
+                    break;
+                }
+            }
+        },
+        |e| tracing::error!("capture stream error: {e}"),
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn worker_loop(
+    mut cons: HeapConsumer<f32>,
+    mut monitor_prod: HeapProducer<f32>,
+    mut local_cons: HeapConsumer<f32>,
+    dev_channels: usize,
+    dev_rate: u32,
+    shared: Arc<Shared>,
+    tx: UnboundedSender<Bytes>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut enc = match opus::Encoder::new(
+        SAMPLE_RATE,
+        opus::Channels::Stereo,
+        opus::Application::Audio,
+    ) {
+        Ok(mut e) => {
+            let _ = e.set_bitrate(opus::Bitrate::Bits(128_000));
+            if let Err(err) = e.set_complexity(5) {
+                tracing::warn!("opus set_complexity: {err}");
+            }
+            if let Err(err) = e.set_signal(opus::Signal::Music) {
+                tracing::warn!("opus set_signal: {err}");
+            }
+            e
+        }
+        Err(e) => {
+            tracing::error!("opus encoder init failed: {e}");
+            return;
+        }
+    };
+
+    let mut conv = RateConverter::new(dev_rate, SAMPLE_RATE);
+    let mut raw = vec![0f32; 16_384];
+    let mut stereo: Vec<f32> = Vec::with_capacity(16_384);
+    let mut frame = [0f32; FRAME_SAMPLES];
+    let mut local = [0f32; FRAME_SAMPLES];
+    let mut packet = vec![0u8; 1024];
+
+    loop {
+        let avail = cons.len();
+        if avail == 0 {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        let n = avail.min(raw.len() / dev_channels * dev_channels);
+        cons.pop_slice(&mut raw[..n]);
+
+        // Маппинг каналов в стерео.
+        stereo.clear();
+        match dev_channels {
+            1 => {
+                for &x in &raw[..n] {
+                    stereo.push(x);
+                    stereo.push(x);
+                }
+            }
+            2 => stereo.extend_from_slice(&raw[..n]),
+            ch => {
+                for fr in raw[..n].chunks_exact(ch) {
+                    stereo.push(fr[0]);
+                    stereo.push(fr[1]);
+                }
+            }
+        }
+        conv.push(&stereo);
+
+        // Нарезка на кадры FRAME_SIZE и кодирование.
+        while conv.pop_frames(&mut frame) == FRAME_SIZE {
+            encode_and_send(
+                &mut enc,
+                &mut frame,
+                &mut local,
+                &mut packet,
+                &shared,
+                &mut monitor_prod,
+                &mut local_cons,
+                &tx,
+            );
+        }
+    }
+    tracing::debug!("capture worker exit");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_and_send(
+    enc: &mut opus::Encoder,
+    frame: &mut [f32; FRAME_SAMPLES],
+    local: &mut [f32; FRAME_SAMPLES],
+    packet: &mut [u8],
+    shared: &Shared,
+    monitor_prod: &mut HeapProducer<f32>,
+    local_cons: &mut HeapConsumer<f32>,
+    tx: &UnboundedSender<Bytes>,
+) {
+    // Gain и mute микрофона.
+    let muted = shared.muted.load(Ordering::Relaxed);
+    let gain = f32::from_bits(shared.input_gain.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+    if muted {
+        frame.fill(0.0);
+    } else if gain < 1.0 {
+        for s in frame.iter_mut() {
+            *s *= gain;
+        }
+    }
+
+    // Уровень входа для UI (микрофон, до подмеса локального PCM), с затуханием.
+    let rms = (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt();
+    let prev = f32::from_bits(shared.input_level.load(Ordering::Relaxed));
+    let lvl = if rms > prev { rms } else { prev * 0.9 };
+    shared.input_level.store(lvl.to_bits(), Ordering::Relaxed);
+
+    // Мониторинг собственного входа (микрофон без локального PCM).
+    if shared.monitor_enabled.load(Ordering::Relaxed) {
+        monitor_prod.push_slice(frame);
+    }
+
+    // Tap входного сигнала (лупер «запись с входа» и др.). Это НЕ RT-поток,
+    // поэтому короткий лок и аллокация здесь допустимы.
+    if let Some(tap) = shared.tap_tx.lock().as_ref() {
+        let _ = tap.send(frame.to_vec());
+    }
+
+    // Локальные источники (семплер/лупер) в отправляемый поток.
+    let m = local_cons.len().min(FRAME_SAMPLES);
+    if m > 0 {
+        local_cons.pop_slice(&mut local[..m]);
+        for (i, &s) in local[..m].iter().enumerate() {
+            frame[i] += s;
+        }
+    }
+
+    match enc.encode_float(frame, packet) {
+        Ok(len) => {
+            // Приёмник отключился — просто роняем кадр, это нормально.
+            let _ = tx.send(Bytes::copy_from_slice(&packet[..len]));
+        }
+        Err(e) => tracing::warn!("opus encode: {e}"),
+    }
+}

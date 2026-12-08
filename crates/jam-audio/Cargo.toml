@@ -1,0 +1,21 @@
+[package]
+name = "jam-audio"
+description = "Реалтайм-аудио тракт клиента JamSpace: захват, Opus, джиттер-буферы, микшер"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+jam-core = { workspace = true }
+cpal = { workspace = true }
+opus = { workspace = true }
+bytes = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+ringbuf = "0.3"
+parking_lot = "0.12"
+
+[dev-dependencies]
+tracing-subscriber = { workspace = true }

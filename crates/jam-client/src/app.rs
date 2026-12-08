@@ -1,0 +1,1070 @@
+//! Корневой eframe::App: экраны «Вход» → «Комнаты» → «Комната»,
+//! прокачка аудиошины (семплер+лупер) в jam-audio и приём сетевых событий.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use eframe::egui;
+use jam_core::{Participant, RoomInfo, UserId, FRAME_SIZE, SAMPLE_RATE};
+
+use crate::net::{NetCmd, NetEvent, NetHandle};
+use crate::sampler::Bus;
+use crate::settings::Settings;
+use crate::video::{self, CameraSystem};
+
+/// Встроенный логотип приложения (JPEG, оранжевая вилка + фиолетовый гриф).
+pub const LOGO_BYTES: &[u8] = include_bytes!("../../../assets/logo.jpg");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    Login,
+    Rooms,
+    Room,
+}
+
+pub struct JamApp {
+    // tokio живёт, пока живёт приложение
+    _rt: tokio::runtime::Runtime,
+    net: NetHandle,
+    settings: Settings,
+    screen: Screen,
+    status: String,
+
+    // --- экран входа ---
+    login_tab_token: bool,
+    username: String,
+    password: String,
+    token_input: String,
+
+    // --- экран комнат ---
+    profile_name: String,
+    rooms: Vec<RoomInfo>,
+    rooms_loading: bool,
+    new_room_name: String,
+    new_room_max: usize,
+
+    // --- комната ---
+    room: Option<RoomInfo>,
+    me: Option<Participant>,
+    participants: HashMap<UserId, Participant>,
+    order: Vec<UserId>,
+    chat: Vec<(String, String, String)>,
+    chat_input: String,
+
+    // --- аудио ---
+    engine: Option<jam_audio::AudioEngine>,
+    audio_error: Option<String>,
+    audio_tx: Option<tokio::sync::mpsc::UnboundedSender<Bytes>>,
+    input_devices: Vec<jam_audio::DeviceInfo>,
+    output_devices: Vec<jam_audio::DeviceInfo>,
+    muted: bool,
+    input_gain: f32,
+    monitor: bool,
+    remote_gains: HashMap<UserId, f32>,
+    levels: HashMap<UserId, f32>,
+    input_level: f32,
+    last_level_poll: Instant,
+
+    // --- семплер + лупер ---
+    bus: Bus,
+    last_pump: Instant,
+    pump_acc: f64,
+    /// Канал tap входного PCM (лупер «запись с входа»).
+    tap_rx: Option<tokio::sync::mpsc::UnboundedReceiver<Vec<f32>>>,
+
+    // --- видео ---
+    camera: Option<CameraSystem>,
+    own_tex: Option<egui::TextureHandle>,
+    remote_tex: HashMap<UserId, egui::TextureHandle>,
+
+    // --- брендинг ---
+    logo_tex: Option<egui::TextureHandle>,
+}
+
+impl JamApp {
+    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+        let rt = tokio::runtime::Runtime::new().expect("не удалось создать tokio runtime");
+        let net = NetHandle::spawn(rt.handle());
+        let settings = Settings::load();
+
+        // Канал Opus-кадров: приёмник отдаём сети сразу (до появления движка),
+        // передатчик уйдёт в engine.start_capture при входе в комнату.
+        let (audio_tx, audio_rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+        net.send(NetCmd::SetAudioSource(Arc::new(tokio::sync::Mutex::new(audio_rx))));
+
+        let has_token = !settings.token.trim().is_empty();
+        let screen = if has_token { Screen::Rooms } else { Screen::Login };
+        if has_token {
+            net.send(NetCmd::RestoreSession {
+                server: settings.server_url.clone(),
+                token: settings.token.clone(),
+            });
+            net.send(NetCmd::ListRooms);
+        }
+
+        Self {
+            _rt: rt,
+            net,
+            username: settings.username.clone(),
+            profile_name: settings.username.clone(),
+            settings,
+            screen,
+            status: String::new(),
+            login_tab_token: false,
+            password: String::new(),
+            token_input: String::new(),
+            rooms: Vec::new(),
+            rooms_loading: has_token,
+            new_room_name: String::new(),
+            new_room_max: 8,
+            room: None,
+            me: None,
+            participants: HashMap::new(),
+            order: Vec::new(),
+            chat: Vec::new(),
+            chat_input: String::new(),
+            engine: None,
+            audio_error: None,
+            audio_tx: Some(audio_tx),
+            input_devices: Vec::new(),
+            output_devices: Vec::new(),
+            muted: false,
+            input_gain: 1.0,
+            monitor: false,
+            remote_gains: HashMap::new(),
+            levels: HashMap::new(),
+            input_level: 0.0,
+            last_level_poll: Instant::now(),
+            bus: Bus::new(),
+            last_pump: Instant::now(),
+            pump_acc: 0.0,
+            tap_rx: None,
+            camera: None,
+            own_tex: None,
+            remote_tex: HashMap::new(),
+            logo_tex: None,
+        }
+    }
+
+    // ---------- сетевые события ----------
+
+    fn handle_event(&mut self, ctx: &egui::Context, e: NetEvent) {
+        match e {
+            NetEvent::AuthOk { token, profile } => {
+                self.settings.token = token;
+                self.settings.username = profile.username.clone();
+                self.settings.save();
+                self.profile_name = profile.display_name.clone();
+                self.status = format!("Вы вошли как {}", profile.display_name);
+                self.screen = Screen::Rooms;
+                self.rooms_loading = true;
+                self.net.send(NetCmd::ListRooms);
+            }
+            NetEvent::TokenAccepted { token } => {
+                self.settings.token = token;
+                self.settings.save();
+                self.status = "Токен принят, вход выполнен".to_string();
+                self.screen = Screen::Rooms;
+            }
+            NetEvent::Unauthorized => {
+                self.settings.token.clear();
+                self.settings.save();
+                self.screen = Screen::Login;
+                self.status = "Сессия истекла — войдите снова".to_string();
+            }
+            NetEvent::Error(m) | NetEvent::Info(m) => {
+                self.status = m;
+            }
+            NetEvent::Rooms(list) => {
+                self.rooms = list;
+                self.rooms_loading = false;
+            }
+            NetEvent::RoomCreated(room) => {
+                self.status = format!("Комната «{}» создана", room.name);
+                self.net.send(NetCmd::JoinRoom { room_id: room.id });
+            }
+            NetEvent::JoinedRoom { room, you } => {
+                self.enter_room(room, you);
+            }
+            NetEvent::RoomClosed(m) => {
+                if self.screen == Screen::Room {
+                    self.leave_room_local();
+                    self.status = m;
+                }
+            }
+            NetEvent::LeftRoom => {
+                self.leave_room_local();
+            }
+            NetEvent::Participants(list) => {
+                self.participants.clear();
+                self.order.clear();
+                for p in list {
+                    self.order.push(p.user_id);
+                    self.participants.insert(p.user_id, p);
+                }
+            }
+            NetEvent::ParticipantJoined(p) => {
+                if !self.order.contains(&p.user_id) {
+                    self.order.push(p.user_id);
+                }
+                self.participants.insert(p.user_id, p);
+            }
+            NetEvent::ParticipantLeft(id) => {
+                self.participants.remove(&id);
+                self.order.retain(|x| *x != id);
+                self.levels.remove(&id);
+                self.remote_gains.remove(&id);
+                self.remote_tex.remove(&id);
+                if let Some(e) = &self.engine {
+                    e.remove_participant(&id);
+                }
+            }
+            NetEvent::ParticipantState { user_id, muted } => {
+                if let Some(p) = self.participants.get_mut(&user_id) {
+                    p.muted = muted;
+                }
+                if let Some(me) = &mut self.me {
+                    if me.user_id == user_id {
+                        me.muted = muted;
+                        self.muted = muted;
+                    }
+                }
+            }
+            NetEvent::Chat { from_name, text, at, .. } => {
+                self.chat.push((fmt_time(at), from_name, text));
+                if self.chat.len() > 500 {
+                    self.chat.drain(..self.chat.len() - 500);
+                }
+            }
+            NetEvent::RemoteAudio { user_id, seq, payload } => {
+                if let Some(e) = &self.engine {
+                    e.submit_remote_frame(user_id, seq, payload);
+                }
+            }
+            NetEvent::RemoteVideo { user_id, jpeg } => {
+                if let Some(img) = video::decode_jpeg(&jpeg) {
+                    match self.remote_tex.get_mut(&user_id) {
+                        Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                        None => {
+                            let name = format!("cam-{user_id}");
+                            self.remote_tex.insert(
+                                user_id,
+                                ctx.load_texture(name, img, egui::TextureOptions::LINEAR),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------- комната ----------
+
+    fn enter_room(&mut self, room: RoomInfo, you: Participant) {
+        self.status = format!("Вы в комнате «{}»", room.name);
+        self.room = Some(room);
+        self.me = Some(you);
+        self.chat.clear();
+        self.participants.clear();
+        self.order.clear();
+        self.screen = Screen::Room;
+
+        self.start_audio();
+
+        // Камера — один раз за сессию приложения.
+        if self.camera.is_none() {
+            self.camera = video::start_camera();
+        }
+    }
+
+    fn leave_room_local(&mut self) {
+        self.room = None;
+        self.me = None;
+        self.participants.clear();
+        self.order.clear();
+        self.levels.clear();
+        self.remote_gains.clear();
+        self.remote_tex.clear();
+        self.screen = Screen::Rooms;
+        self.rooms_loading = true;
+        self.net.send(NetCmd::ListRooms);
+    }
+
+    fn start_audio(&mut self) {
+        if self.engine.is_none() && self.audio_error.is_none() {
+            match jam_audio::AudioEngine::new() {
+                Ok(e) => {
+                    self.input_devices = e.input_devices();
+                    self.output_devices = e.output_devices();
+                    self.engine = Some(e);
+                }
+                Err(e) => {
+                    self.audio_error = Some(format!("Аудиодвижок недоступен: {e}"));
+                    return;
+                }
+            }
+        }
+        if let (Some(e), Some(tx)) = (&mut self.engine, &self.audio_tx) {
+            if let Err(err) = e.start_capture(self.settings.input_device.as_deref(), tx.clone()) {
+                self.status = format!("Захват звука: {err}");
+            }
+            if let Err(err) = e.start_playback(self.settings.output_device.as_deref()) {
+                self.status = format!("Вывод звука: {err}");
+            }
+            e.set_muted(self.muted);
+            e.set_input_gain(self.input_gain);
+            e.set_monitor_enabled(self.monitor);
+        }
+    }
+
+    /// UI-тактовая задача (~каждые 5 мс из eframe update): генерирует блоки
+    /// f32 stereo 48k (семплер + лупер) и зовёт engine.push_local_pcm.
+    fn pump_audio_bus(&mut self) {
+        // Сначала дренируем tap входного PCM (запись лупа «с входа»).
+        if let Some(rx) = &mut self.tap_rx {
+            while let Ok(block) = rx.try_recv() {
+                self.bus.looper.capture_input(&block);
+            }
+        }
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_pump);
+        self.last_pump = now;
+        if self.screen != Screen::Room {
+            self.pump_acc = 0.0;
+            return;
+        }
+        self.pump_acc += dt.as_secs_f64() * SAMPLE_RATE as f64;
+        let cap = (SAMPLE_RATE / 4) as usize; // не более 250 мс за проход
+        let mut frames = self.pump_acc as usize;
+        if frames > cap {
+            frames = cap;
+            self.pump_acc = cap as f64;
+        }
+        frames -= frames % FRAME_SIZE;
+        if frames == 0 {
+            return;
+        }
+        self.pump_acc -= frames as f64;
+        let block = self.bus.render_block(frames);
+        if let Some(e) = &self.engine {
+            e.push_local_pcm(&block);
+        }
+    }
+
+    fn poll_levels(&mut self) {
+        if self.last_level_poll.elapsed() < Duration::from_millis(100) {
+            return;
+        }
+        self.last_level_poll = Instant::now();
+        if let Some(e) = &self.engine {
+            self.input_level = e.input_level().clamp(0.0, 1.0);
+            for (id, l) in e.remote_levels() {
+                self.levels.insert(id, l.clamp(0.0, 1.0));
+            }
+        }
+    }
+
+    fn pump_camera(&mut self, ctx: &egui::Context) {
+        if self.screen != Screen::Room {
+            return;
+        }
+        let Some(cam) = &self.camera else { return };
+        if let Ok(mut p) = cam.preview.lock() {
+            if let Some(fr) = p.take() {
+                let img = egui::ColorImage::from_rgb(
+                    [fr.width as usize, fr.height as usize],
+                    &fr.rgb,
+                );
+                match &mut self.own_tex {
+                    Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                    None => {
+                        self.own_tex =
+                            Some(ctx.load_texture("me", img, egui::TextureOptions::LINEAR));
+                    }
+                }
+            }
+        }
+        while let Ok(jpeg) = cam.jpeg_rx.try_recv() {
+            self.net.send(NetCmd::SendVideo(jpeg));
+        }
+    }
+
+    // ---------- экраны ----------
+
+    /// Текстура логотипа (ленивая загрузка из встроенных байтов).
+    fn logo_texture(&mut self, ui: &egui::Ui) -> &egui::TextureHandle {
+        self.logo_tex.get_or_insert_with(|| {
+            let img = image::load_from_memory(LOGO_BYTES)
+                .expect("логотип должен декодироваться")
+                .to_rgba8();
+            let (w, h) = (img.width() as usize, img.height() as usize);
+            let color = egui::ColorImage::from_rgba_unmultiplied([w, h], &img.into_raw());
+            ui.ctx().load_texture("logo", color, egui::TextureOptions::LINEAR)
+        })
+    }
+
+    fn ui_login(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(20.0);
+                let tex = self.logo_texture(ui).clone();
+                ui.add(egui::Image::new(&tex).max_width(220.0));
+                ui.add_space(6.0);
+                ui.heading("fork_jam — онлайн-репетиции");
+                ui.add_space(10.0);
+            });
+
+            ui.columns(3, |cols| {
+                cols[0].add_space(1.0);
+                let ui = &mut cols[1];
+
+                ui.horizontal(|ui| {
+                    ui.label("Сервер:");
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut self.settings.server_url)
+                            .desired_width(220.0))
+                        .changed()
+                    {
+                        self.settings.save();
+                    }
+                });
+                ui.add_space(8.0);
+
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(!self.login_tab_token, "Логин / пароль")
+                        .clicked()
+                    {
+                        self.login_tab_token = false;
+                    }
+                    if ui
+                        .selectable_label(self.login_tab_token, "Вход по токену")
+                        .clicked()
+                    {
+                        self.login_tab_token = true;
+                    }
+                });
+                ui.separator();
+
+                if !self.login_tab_token {
+                    ui.horizontal(|ui| {
+                        ui.label("Логин:  ");
+                        ui.text_edit_singleline(&mut self.username);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Пароль:");
+                        ui.add(egui::TextEdit::singleline(&mut self.password).password(true));
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Войти").clicked() {
+                            self.settings.username = self.username.clone();
+                            self.settings.save();
+                            self.status = "Вход…".to_string();
+                            self.net.send(NetCmd::Login {
+                                server: self.settings.server_url.clone(),
+                                username: self.username.clone(),
+                                password: self.password.clone(),
+                            });
+                        }
+                        if ui.button("Зарегистрироваться").clicked() {
+                            self.settings.username = self.username.clone();
+                            self.settings.save();
+                            self.status = "Регистрация…".to_string();
+                            self.net.send(NetCmd::Register {
+                                server: self.settings.server_url.clone(),
+                                username: self.username.clone(),
+                                password: self.password.clone(),
+                            });
+                        }
+                    });
+                } else {
+                    ui.label("Завершите вход в браузере, скопируйте токен и вставьте его:");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.token_input)
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if ui.button("Войти по токену").clicked() {
+                        let token = self.token_input.trim().to_string();
+                        if token.is_empty() {
+                            self.status = "Вставьте токен".to_string();
+                        } else {
+                            self.status = "Проверка токена…".to_string();
+                            self.net.send(NetCmd::LoginWithToken {
+                                server: self.settings.server_url.clone(),
+                                token,
+                            });
+                        }
+                    }
+                }
+
+                ui.add_space(14.0);
+                ui.separator();
+                ui.label("Вход через соцсети:");
+                ui.horizontal(|ui| {
+                    for (id, label) in [
+                        ("google", "Войти через Google"),
+                        ("yandex", "Войти через Яндекс"),
+                        ("vk", "Войти через ВК"),
+                    ] {
+                        if ui.button(label).clicked() {
+                            let url = format!(
+                                "{}/auth/oauth/{id}/start",
+                                self.settings.server_url.trim_end_matches('/')
+                            );
+                            match open::that(&url) {
+                                Ok(()) => {
+                                    self.login_tab_token = true;
+                                    self.status = "Завершите вход в браузере, затем вставьте токен"
+                                        .to_string();
+                                }
+                                Err(e) => {
+                                    self.status = format!("Не удалось открыть браузер: {e}");
+                                }
+                            }
+                        }
+                    }
+                });
+
+                ui.add_space(10.0);
+                if !self.status.is_empty() {
+                    ui.colored_label(egui::Color32::LIGHT_BLUE, &self.status);
+                }
+                cols[2].add_space(1.0);
+            });
+        });
+    }
+
+    fn ui_rooms(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("top_rooms").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("Комнаты");
+                ui.separator();
+                ui.label(format!("Вы: {}", self.profile_name));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Выйти из аккаунта").clicked() {
+                        self.net.send(NetCmd::Logout);
+                        self.settings.token.clear();
+                        self.settings.save();
+                        self.screen = Screen::Login;
+                        self.status = String::new();
+                    }
+                });
+            });
+        });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Обновить").clicked() {
+                    self.rooms_loading = true;
+                    self.net.send(NetCmd::ListRooms);
+                }
+                if self.rooms_loading {
+                    ui.spinner();
+                }
+                if !self.status.is_empty() {
+                    ui.colored_label(egui::Color32::LIGHT_BLUE, &self.status);
+                }
+            });
+            ui.separator();
+
+            ui.columns(2, |cols| {
+                let ui = &mut cols[0];
+                ui.heading("Список комнат");
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    if self.rooms.is_empty() && !self.rooms_loading {
+                        ui.label("Комнат пока нет — создайте свою справа.");
+                    }
+                    let mut join: Option<jam_core::RoomId> = None;
+                    for room in &self.rooms {
+                        ui.group(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.strong(&room.name);
+                                    ui.label(format!(
+                                        "Участники: {}/{}",
+                                        room.participants, room.max_participants
+                                    ));
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.button("Войти").clicked() {
+                                            join = Some(room.id);
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    }
+                    if let Some(id) = join {
+                        self.status = "Вход в комнату…".to_string();
+                        self.net.send(NetCmd::JoinRoom { room_id: id });
+                    }
+                });
+
+                let ui = &mut cols[1];
+                ui.heading("Создать комнату");
+                ui.horizontal(|ui| {
+                    ui.label("Название:");
+                    ui.text_edit_singleline(&mut self.new_room_name);
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Макс. участников:");
+                    ui.add(egui::Slider::new(&mut self.new_room_max, 2..=16));
+                });
+                let can_create = !self.new_room_name.trim().is_empty();
+                if ui.add_enabled(can_create, egui::Button::new("Создать")).clicked() {
+                    self.net.send(NetCmd::CreateRoom {
+                        name: self.new_room_name.trim().to_string(),
+                        max_participants: Some(self.new_room_max),
+                    });
+                }
+            });
+        });
+    }
+
+    fn ui_room(&mut self, ui: &mut egui::Ui) {
+        // Верхняя панель
+        egui::Panel::top("top_room").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let name = self
+                    .room
+                    .as_ref()
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| "Комната".to_string());
+                ui.heading(name);
+                if !self.status.is_empty() {
+                    ui.separator();
+                    ui.colored_label(egui::Color32::LIGHT_BLUE, &self.status);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Покинуть комнату").clicked() {
+                        self.net.send(NetCmd::LeaveRoom);
+                    }
+                });
+            });
+        });
+
+        // Левая панель: мои настройки + участники
+        let mut input_device_changed = false;
+        let mut output_device_changed = false;
+        egui::Panel::left("left_room")
+            .default_size(300.0)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.heading("Мой звук");
+                    if let Some(err) = &self.audio_error {
+                        ui.colored_label(egui::Color32::LIGHT_RED, err);
+                    }
+
+                    ui.horizontal(|ui| {
+                        ui.label("Микрофон:");
+                        let label = if self.muted { "выключен" } else { "включён" };
+                        if ui.button(label).clicked() {
+                            self.muted = !self.muted;
+                            if let Some(e) = &self.engine {
+                                e.set_muted(self.muted);
+                            }
+                            self.net.send(NetCmd::SetMuted(self.muted));
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.label("Громкость входа:");
+                        if ui
+                            .add(egui::Slider::new(&mut self.input_gain, 0.0..=2.0))
+                            .changed()
+                        {
+                            if let Some(e) = &self.engine {
+                                e.set_input_gain(self.input_gain);
+                            }
+                            self.net.send(NetCmd::SetGain(self.input_gain));
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.label("Уровень входа:");
+                        ui.add(
+                            egui::ProgressBar::new(self.input_level)
+                                .desired_width(120.0)
+                                .show_percentage(),
+                        );
+                    });
+
+                    if ui
+                        .checkbox(&mut self.monitor, "Локальный мониторинг (слышать себя)")
+                        .changed()
+                    {
+                        if let Some(e) = &self.engine {
+                            e.set_monitor_enabled(self.monitor);
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                    if Self::device_combo(
+                        ui,
+                        "Входное устройство",
+                        &self.input_devices,
+                        &mut self.settings.input_device,
+                    ) {
+                        input_device_changed = true;
+                    }
+                    if Self::device_combo(
+                        ui,
+                        "Выходное устройство",
+                        &self.output_devices,
+                        &mut self.settings.output_device,
+                    ) {
+                        output_device_changed = true;
+                    }
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.heading("Участники");
+
+                    let ids: Vec<UserId> = self.order.clone();
+                    let mut gain_updates: Vec<(UserId, f32)> = Vec::new();
+                    for id in ids {
+                        let Some(p) = self.participants.get(&id).cloned() else { continue };
+                        let is_me = self.me.as_ref().map(|m| m.user_id) == Some(id);
+                        let level = self.levels.get(&id).copied().unwrap_or(0.0);
+                        let gain = self.remote_gains.get(&id).copied().unwrap_or(1.0);
+                        ui.group(|ui| {
+                            ui.horizontal(|ui| {
+                                let (mark, color) = if p.muted {
+                                    ("■", egui::Color32::LIGHT_RED)
+                                } else {
+                                    ("●", egui::Color32::LIGHT_GREEN)
+                                };
+                                ui.colored_label(color, mark);
+                                ui.strong(&p.display_name);
+                                if is_me {
+                                    ui.label("(вы)");
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::ProgressBar::new(level).desired_width(90.0),
+                                );
+                                if !is_me {
+                                    let mut g = gain;
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut g, 0.0..=1.5)
+                                                .show_value(false),
+                                        )
+                                        .changed()
+                                    {
+                                        gain_updates.push((id, g));
+                                    }
+                                }
+                            });
+                        });
+                    }
+                    for (id, g) in gain_updates {
+                        self.remote_gains.insert(id, g);
+                        if let Some(e) = &self.engine {
+                            e.set_remote_gain(&id, g);
+                        }
+                    }
+                });
+            });
+
+        if input_device_changed {
+            self.settings.save();
+            if let (Some(e), Some(tx)) = (&mut self.engine, &self.audio_tx) {
+                if let Err(err) = e.start_capture(self.settings.input_device.as_deref(), tx.clone())
+                {
+                    self.status = format!("Захват звука: {err}");
+                }
+            }
+        }
+        if output_device_changed {
+            self.settings.save();
+            if let Some(e) = &mut self.engine {
+                if let Err(err) = e.start_playback(self.settings.output_device.as_deref()) {
+                    self.status = format!("Вывод звука: {err}");
+                }
+            }
+        }
+
+        // Центральная панель: видео, семплер/лупер, чат
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                self.ui_video_panel(ui);
+                ui.add_space(8.0);
+                ui.separator();
+                self.ui_sampler_panel(ui);
+                ui.add_space(8.0);
+                ui.separator();
+                self.ui_looper_panel(ui);
+                ui.add_space(8.0);
+                ui.separator();
+                self.ui_chat_panel(ui);
+            });
+        });
+    }
+
+    fn ui_video_panel(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Видео");
+        ui.horizontal_wrapped(|ui| {
+            // Собственная камера
+            ui.vertical(|ui| {
+                ui.label("Вы");
+                match &self.own_tex {
+                    Some(t) => {
+                        ui.image((t.id(), egui::vec2(160.0, 120.0)));
+                    }
+                    None => {
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(160.0, 120.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect_filled(rect, 4.0, egui::Color32::from_gray(30));
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "камера недоступна",
+                            egui::FontId::default(),
+                            egui::Color32::GRAY,
+                        );
+                    }
+                }
+            });
+            // Участники
+            let ids: Vec<UserId> = self.order.clone();
+            for id in ids {
+                if self.me.as_ref().map(|m| m.user_id) == Some(id) {
+                    continue;
+                }
+                let name = self
+                    .participants
+                    .get(&id)
+                    .map(|p| p.display_name.clone())
+                    .unwrap_or_else(|| "участник".to_string());
+                let tex = self.remote_tex.get(&id).map(|t| (t.id(), t.resolution_vec2()));
+                ui.vertical(|ui| {
+                    ui.label(name);
+                    match tex {
+                        Some((tid, _sz)) => {
+                            ui.image((tid, egui::vec2(160.0, 120.0)));
+                        }
+                        None => {
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(160.0, 120.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(rect, 4.0, egui::Color32::from_gray(30));
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    fn ui_sampler_panel(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Семплер");
+        let mut trigger: Option<usize> = None;
+        let mut load: Option<usize> = None;
+        egui::Grid::new("sampler_grid").num_columns(4).show(ui, |ui| {
+            for i in 0..self.bus.sampler.pads.len() {
+                let pad = &mut self.bus.sampler.pads[i];
+                ui.vertical(|ui| {
+                    let label = if pad.is_loaded() {
+                        pad.label.clone()
+                    } else {
+                        format!("{} (пусто)", pad.label)
+                    };
+                    let btn = egui::Button::new(label).min_size(egui::vec2(140.0, 42.0));
+                    if ui.add(btn).clicked() {
+                        trigger = Some(i);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.small_button("загрузить").clicked() {
+                            load = Some(i);
+                        }
+                        ui.add_sized(
+                            [64.0, 18.0],
+                            egui::Slider::new(&mut pad.volume, 0.0..=1.5).show_value(false),
+                        );
+                    });
+                });
+                if i % 4 == 3 {
+                    ui.end_row();
+                }
+            }
+        });
+        if let Some(i) = trigger {
+            self.bus.sampler.trigger(i);
+        }
+        if let Some(i) = load {
+            let file = rfd::FileDialog::new()
+                .add_filter("Аудио", &["wav", "wave", "mp3"])
+                .pick_file();
+            if let Some(path) = file {
+                match self.bus.sampler.load(i, &path) {
+                    Ok(name) => self.status = format!("Пэд {}: загружен «{}»", i + 1, name),
+                    Err(e) => self.status = format!("Не удалось загрузить сэмпл: {e}"),
+                }
+            }
+        }
+    }
+
+    fn ui_looper_panel(&mut self, ui: &mut egui::Ui) {
+        use crate::looper::RecordSource;
+        ui.heading("Лупер");
+        ui.horizontal(|ui| {
+            let rec_label = if self.bus.looper.recording { "Стоп запись" } else { "Запись" };
+            if ui.button(rec_label).clicked() {
+                if self.bus.looper.recording {
+                    self.bus.looper.stop_record();
+                    self.stop_input_tap();
+                } else {
+                    self.bus.looper.start_record();
+                    if self.bus.looper.source == RecordSource::Input {
+                        self.start_input_tap();
+                    }
+                }
+            }
+            let play_label = if self.bus.looper.playing { "Пауза" } else { "Пуск" };
+            if ui
+                .add_enabled(self.bus.looper.has_loop(), egui::Button::new(play_label))
+                .clicked()
+            {
+                self.bus.looper.toggle_play();
+            }
+            if ui
+                .add_enabled(self.bus.looper.has_loop(), egui::Button::new("Очистить"))
+                .clicked()
+            {
+                self.bus.looper.clear();
+            }
+            ui.label(self.bus.looper.status());
+        });
+        ui.horizontal(|ui| {
+            ui.label("Источник записи:");
+            ui.selectable_value(&mut self.bus.looper.source, RecordSource::Input, "С входа (мик/лайн)");
+            ui.selectable_value(&mut self.bus.looper.source, RecordSource::Bus, "С шины (семплер/луп)");
+        });
+        ui.small("«С входа» пишет сигнал выбранного аудиоустройства (микрофон, линейный вход звуковой карты).");
+    }
+
+    /// Подписаться на tap входного PCM (лупер пишет «с входа»).
+    fn start_input_tap(&mut self) {
+        if let Some(e) = &self.engine {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            e.set_input_tap(Some(tx));
+            self.tap_rx = Some(rx);
+        }
+    }
+
+    /// Отписаться от tap входного PCM.
+    fn stop_input_tap(&mut self) {
+        if let Some(e) = &self.engine {
+            e.set_input_tap(None);
+        }
+        self.tap_rx = None;
+    }
+
+    fn ui_chat_panel(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Чат");
+        egui::ScrollArea::vertical()
+            .id_salt("chat_scroll")
+            .max_height(160.0)
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                for (t, name, text) in &self.chat {
+                    ui.label(format!("[{t}] {name}: {text}"));
+                }
+            });
+        let mut send = false;
+        ui.horizontal(|ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.chat_input)
+                    .hint_text("Сообщение…")
+                    .desired_width(f32::INFINITY),
+            );
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                send = true;
+            }
+            if ui.button("Отправить").clicked() {
+                send = true;
+            }
+        });
+        if send {
+            let text = self.chat_input.trim().to_string();
+            if !text.is_empty() {
+                self.net.send(NetCmd::Chat(text));
+                self.chat_input.clear();
+            }
+        }
+    }
+
+    fn device_combo(
+        ui: &mut egui::Ui,
+        label: &str,
+        devices: &[jam_audio::DeviceInfo],
+        selected: &mut Option<String>,
+    ) -> bool {
+        let mut changed = false;
+        let current = selected.clone().unwrap_or_else(|| "По умолчанию".to_string());
+        egui::ComboBox::from_label(label)
+            .selected_text(current)
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(selected.is_none(), "По умолчанию").clicked() {
+                    *selected = None;
+                    changed = true;
+                }
+                for d in devices {
+                    let name = d.name.clone();
+                    let sel = selected.as_deref() == Some(name.as_str());
+                    let suffix = if d.is_default { " (по умолчанию)" } else { "" };
+                    if ui
+                        .selectable_label(sel, format!("{name}{suffix}"))
+                        .clicked()
+                    {
+                        *selected = Some(name);
+                        changed = true;
+                    }
+                }
+            });
+        changed
+    }
+}
+
+impl eframe::App for JamApp {
+    /// Не-UI логика: сетевые события, аудиошина, телеметрия, камера.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        while let Some(e) = self.net.try_recv() {
+            self.handle_event(ctx, e);
+        }
+        self.pump_audio_bus();
+        self.poll_levels();
+        self.pump_camera(ctx);
+
+        let delay = if self.screen == Screen::Room { 5 } else { 50 };
+        ctx.request_repaint_after(Duration::from_millis(delay));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        match self.screen {
+            Screen::Login => self.ui_login(ui),
+            Screen::Rooms => self.ui_rooms(ui),
+            Screen::Room => self.ui_room(ui),
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.settings.save();
+    }
+}
+
+/// unix-секунды → "ЧЧ:ММ" (МСК, UTC+3).
+fn fmt_time(at: i64) -> String {
+    let t = (at + 3 * 3600).rem_euclid(86_400);
+    format!("{:02}:{:02}", t / 3600, (t / 60) % 60)
+}
