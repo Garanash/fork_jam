@@ -42,7 +42,7 @@ mod theme {
 }
 
 /// Основной сервер (Москва).
-const MAIN_SERVER_URL: &str = "http://94.29.45.182:8080";
+const MAIN_SERVER_URL: &str = "https://forkjam.ru";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
