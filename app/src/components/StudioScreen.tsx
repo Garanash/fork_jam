@@ -1,0 +1,397 @@
+import { useEffect, useRef, useState } from 'react'
+import type { FormEvent } from 'react'
+import { Camera, CameraOff, Circle, Disc3, Download, LogOut, MessageSquare, Mic, MicOff, Music2, Pause, Play, Radio, Send, Square, Trash2, Upload, Users, Volume2 } from 'lucide-react'
+import { roomSocketUrl, type Participant, type RoomInfo, type Session } from '@/lib/api'
+import { StudioMedia, type AudioNetworkStats, type LoopState } from '@/lib/media'
+
+interface StudioScreenProps {
+  session: Session
+  room: RoomInfo
+  onLeave: () => void
+}
+
+interface ChatMessage {
+  id: string
+  from: string
+  fromName: string
+  text: string
+  at: number
+}
+
+interface Pad {
+  name: string
+  source?: string
+  volume: number
+}
+
+type ServerMessage =
+  | { type: 'welcome'; room: RoomInfo; you: Participant; media_port: number }
+  | { type: 'participant_joined'; participant: Participant }
+  | { type: 'participant_left'; user_id: string }
+  | { type: 'participants'; list: Participant[] }
+  | { type: 'chat'; from: string; from_name: string; text: string; at: number }
+  | { type: 'participant_state'; user_id: string; muted: boolean }
+  | { type: 'error'; message: string }
+
+const initialPads: Pad[] = [
+  { name: 'Kick', source: 'samples/kick.wav', volume: 0.8 },
+  { name: 'Snare', source: 'samples/snare.wav', volume: 0.8 },
+  { name: 'Hi-hat', source: 'samples/hat.wav', volume: 0.65 },
+  { name: 'Clap', source: 'samples/clap.wav', volume: 0.75 },
+  ...Array.from({ length: 4 }, () => ({ name: '', volume: 0.8 })),
+]
+
+export function StudioScreen({ session, room: initialRoom, onLeave }: StudioScreenProps) {
+  const [room, setRoom] = useState(initialRoom)
+  const [participants, setParticipants] = useState<Participant[]>([])
+  const [selfId, setSelfId] = useState('')
+  const [messages, setMessages] = useState<ChatMessage[]>([])
+  const [chatInput, setChatInput] = useState('')
+  const [connection, setConnection] = useState<'connecting' | 'online' | 'closed'>('connecting')
+  const [network, setNetwork] = useState('Медиаканал ещё не подключён')
+  const [error, setError] = useState('')
+  const [mediaReady, setMediaReady] = useState(false)
+  const [mediaBusy, setMediaBusy] = useState<'microphone' | 'camera' | null>(null)
+  const [micEnabled, setMicEnabled] = useState(false)
+  const [cameraEnabled, setCameraEnabled] = useState(false)
+  const [gain, setGain] = useState(1)
+  const [level, setLevel] = useState(0)
+  const [localStream, setLocalStream] = useState<MediaStream | null>(null)
+  const [frames, setFrames] = useState<Record<string, string>>({})
+  const [pads, setPads] = useState(initialPads)
+  const [activePad, setActivePad] = useState<number | null>(null)
+  const [audioStats, setAudioStats] = useState<AudioNetworkStats>({ sent: 0, received: 0, decodedScheduled: 0 })
+  const [loop, setLoop] = useState<LoopState>({ status: 'empty', position: 0, duration: 0, source: 'input' })
+  const [loopSource, setLoopSource] = useState<'input' | 'bus'>('input')
+
+  const wsRef = useRef<WebSocket | null>(null)
+  const mediaRef = useRef<StudioMedia | null>(null)
+  const localVideoRef = useRef<HTMLVideoElement | null>(null)
+  const chatEndRef = useRef<HTMLDivElement | null>(null)
+  const fileInputs = useRef<Array<HTMLInputElement | null>>([])
+  const loadedPads = useRef(new Set<number>())
+  const padTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    if (localVideoRef.current) localVideoRef.current.srcObject = localStream
+  }, [localStream])
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ block: 'nearest' })
+  }, [messages])
+
+  useEffect(() => {
+    let disposed = false
+    const ws = new WebSocket(roomSocketUrl(initialRoom.id, session.token))
+    wsRef.current = ws
+
+    ws.onopen = () => setConnection('connecting')
+    ws.onmessage = (event) => {
+      let message: ServerMessage
+      try { message = JSON.parse(String(event.data)) } catch { return }
+      if (message.type === 'welcome') {
+        setSelfId(message.you.user_id)
+        setRoom(message.room)
+        setParticipants((current) => current.some((p) => p.user_id === message.you.user_id) ? current : [...current, message.you])
+        setConnection('online')
+        setError('')
+        const media = new StudioMedia({
+          onRemoteFrame: (userId, url) => setFrames((current) => ({ ...current, [userId]: url })),
+          onRemoteFrameRemove: (userId) => setFrames((current) => {
+            const next = { ...current }
+            delete next[userId]
+            return next
+          }),
+          onLocalStream: setLocalStream,
+          onError: (message) => setError(message),
+          onNetworkState: (state, detail) => setNetwork(detail || (state === 'connected' ? 'Медиаканал подключён' : state === 'unsupported' ? 'WebCodecs не поддерживается' : 'Медиаканал отключён')),
+          onAudioLevel: setLevel,
+          onAudioStats: setAudioStats,
+          onLoopState: setLoop,
+        })
+        mediaRef.current = media
+        setMediaReady(false)
+        void media.connect(message.room.id, message.you.user_id, session.token).then(() => {
+          if (!disposed && mediaRef.current === media) setMediaReady(true)
+        }).catch((reason) => {
+          if (!disposed) setError(reason instanceof Error ? reason.message : 'Не удалось подключить медиаканал')
+        })
+      } else if (message.type === 'participants') {
+        setParticipants(message.list)
+      } else if (message.type === 'participant_joined') {
+        setParticipants((current) => [...current.filter((p) => p.user_id !== message.participant.user_id), message.participant])
+      } else if (message.type === 'participant_left') {
+        setParticipants((current) => current.filter((p) => p.user_id !== message.user_id))
+        setFrames((current) => {
+          const next = { ...current }
+          delete next[message.user_id]
+          return next
+        })
+      } else if (message.type === 'participant_state') {
+        setParticipants((current) => current.map((p) => p.user_id === message.user_id ? { ...p, muted: message.muted } : p))
+      } else if (message.type === 'chat') {
+        setMessages((current) => [...current.slice(-499), {
+          id: `${message.at}-${message.from}-${current.length}`,
+          from: message.from,
+          fromName: message.from_name,
+          text: message.text,
+          at: message.at,
+        }])
+      } else if (message.type === 'error') {
+        setError(message.message)
+      }
+    }
+    ws.onerror = () => setError('Ошибка управляющего WebSocket')
+    ws.onclose = () => {
+      if (!disposed) {
+        setConnection('closed')
+        setMediaReady(false)
+      }
+      mediaRef.current?.close()
+      mediaRef.current = null
+    }
+
+    return () => {
+      disposed = true
+      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'leave' }))
+      ws.close()
+      mediaRef.current?.close()
+      mediaRef.current = null
+      if (padTimer.current) clearTimeout(padTimer.current)
+    }
+  }, [initialRoom.id, session.token])
+
+  function sendControl(message: object) {
+    if (wsRef.current?.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify(message))
+  }
+
+  async function toggleMicrophone() {
+    const media = mediaRef.current
+    if (!mediaReady || !media || mediaBusy) return
+    setMediaBusy('microphone')
+    try {
+      const next = !micEnabled
+      await media.setMicrophoneEnabled(next)
+      setMicEnabled(next)
+      media.setMuted(!next)
+      sendControl({ type: 'set_muted', muted: !next })
+      setError('')
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Микрофон недоступен')
+    } finally {
+      setMediaBusy(null)
+    }
+  }
+
+  async function toggleCamera() {
+    const media = mediaRef.current
+    if (!mediaReady || !media || mediaBusy) return
+    setMediaBusy('camera')
+    try {
+      const next = !cameraEnabled
+      await media.setCameraEnabled(next)
+      setCameraEnabled(next)
+      setError('')
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Камера недоступна')
+    } finally {
+      setMediaBusy(null)
+    }
+  }
+
+  async function preparePad(index: number) {
+    const media = mediaRef.current
+    if (!media) throw new Error('Медиадвижок ещё подключается')
+    await media.ensureAudio()
+    const pad = pads[index]
+    if (pad.source && !loadedPads.current.has(index)) {
+      await media.loadPad(index, `${import.meta.env.BASE_URL}${pad.source}`)
+      loadedPads.current.add(index)
+    }
+  }
+
+  async function triggerPad(index: number) {
+    try {
+      if (!pads[index].source) {
+        fileInputs.current[index]?.click()
+        return
+      }
+      await preparePad(index)
+      mediaRef.current?.triggerPad(index)
+      setActivePad(index)
+      if (padTimer.current) clearTimeout(padTimer.current)
+      padTimer.current = setTimeout(() => setActivePad(null), 140)
+      setError('')
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Не удалось воспроизвести сэмпл')
+    }
+  }
+
+  async function uploadPad(index: number, file?: File) {
+    if (!file) return
+    try {
+      const media = mediaRef.current
+      if (!media) throw new Error('Медиадвижок ещё подключается')
+      await media.ensureAudio()
+      await media.loadPad(index, file)
+      loadedPads.current.add(index)
+      setPads((current) => current.map((pad, padIndex) => padIndex === index ? { ...pad, name: file.name.replace(/\.[^.]+$/, ''), source: 'custom' } : pad))
+      setError('')
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Не удалось загрузить сэмпл')
+    }
+  }
+
+  function sendChat(event: FormEvent) {
+    event.preventDefault()
+    const text = chatInput.trim()
+    if (!text) return
+    sendControl({ type: 'chat', text })
+    setChatInput('')
+  }
+
+  function leave() {
+    sendControl({ type: 'leave' })
+    onLeave()
+  }
+
+  const remoteParticipants = participants.filter((p) => p.user_id !== selfId)
+
+  return (
+    <main className="studio-page">
+      <header className="topbar studio-topbar">
+        <div className="brand-lockup">
+          <img src={`${import.meta.env.BASE_URL}emblem.png`} alt="fork_jam" />
+          <span className="brand-word">fork_jam</span>
+        </div>
+        <div className="studio-room-title"><span className="section-kicker"><Radio size={14} /> РЕПЕТИЦИЯ</span><h1>{room.name}</h1></div>
+        <div className="studio-actions">
+          <span className={`connection-pill ${connection}`}><span className="status-dot" />{connection === 'online' ? 'В сети' : connection === 'connecting' ? 'Подключение' : 'Отключено'}</span>
+          <button type="button" className="button button-secondary" onClick={leave}><LogOut size={18} /><span>Покинуть</span></button>
+        </div>
+      </header>
+
+      {error && <div className="studio-error form-message error" role="alert">{error}<button type="button" className="icon-button" onClick={() => setError('')} aria-label="Закрыть ошибку">×</button></div>}
+
+      <div className="studio-layout">
+        <aside className="participants-panel studio-panel">
+          <div className="panel-heading"><span><Users size={18} /> Участники</span><b>{participants.length}/{room.max_participants}</b></div>
+          <div className="participant-list">
+            {participants.map((participant) => (
+              <div className="participant-row" key={participant.user_id}>
+                <span className="avatar">{participant.display_name.slice(0, 1).toUpperCase()}</span>
+                <span className="participant-name"><strong>{participant.display_name}</strong><small>{participant.user_id === selfId ? 'Вы' : participant.muted ? 'Микрофон выключен' : 'В комнате'}</small></span>
+                {participant.muted ? <MicOff size={16} className="danger-icon" /> : <span className="status-dot" />}
+              </div>
+            ))}
+          </div>
+          <div
+            className="network-note"
+            data-audio-sent={audioStats.sent}
+            data-audio-received={audioStats.received}
+            data-audio-decoded={audioStats.decodedScheduled}
+          >
+            <Radio size={15} />
+            <span className="network-copy">
+              <span>{network}</span>
+              <span className="audio-stats" aria-label={`Opus: отправлено ${audioStats.sent}, принято ${audioStats.received}, декодировано и запланировано ${audioStats.decodedScheduled}`}>
+                Opus ↑{audioStats.sent} ↓{audioStats.received} · декод. {audioStats.decodedScheduled}
+              </span>
+            </span>
+          </div>
+        </aside>
+
+        <section className="studio-main">
+          <section className="studio-panel media-panel">
+            <div className="panel-heading"><span><Camera size={18} /> Видео и звук</span><span className="media-hint">320×240 · Opus 48 кГц</span></div>
+            <div className="video-grid">
+              <div className="video-tile">
+                <video ref={localVideoRef} autoPlay muted playsInline />
+                {!localStream && <div className="video-placeholder"><CameraOff size={26} /><span>Камера выключена</span></div>}
+                <span className="video-name">Вы</span>
+              </div>
+              {remoteParticipants.map((participant) => (
+                <div className="video-tile" key={participant.user_id}>
+                  {frames[participant.user_id] ? <img src={frames[participant.user_id]} alt={`Видео: ${participant.display_name}`} /> : <div className="video-placeholder"><CameraOff size={26} /><span>Нет видео</span></div>}
+                  <span className="video-name">{participant.display_name}</span>
+                </div>
+              ))}
+            </div>
+            <div className="media-controls">
+              <button type="button" className={`button ${micEnabled ? 'button-secondary' : 'button-primary'}`} onClick={() => void toggleMicrophone()} disabled={!mediaReady || mediaBusy !== null}>{micEnabled ? <Mic size={18} /> : <MicOff size={18} />}{mediaBusy === 'microphone' ? 'Подключаем…' : micEnabled ? 'Микрофон включён' : 'Включить микрофон'}</button>
+              <button type="button" className={`button ${cameraEnabled ? 'button-secondary' : 'button-primary'}`} onClick={() => void toggleCamera()} disabled={!mediaReady || mediaBusy !== null}>{cameraEnabled ? <Camera size={18} /> : <CameraOff size={18} />}{mediaBusy === 'camera' ? 'Подключаем…' : cameraEnabled ? 'Камера включена' : 'Включить камеру'}</button>
+              <label className="gain-control"><Volume2 size={17} /><input aria-label="Громкость микрофона" type="range" min={0} max={1} step={0.05} value={gain} disabled={!mediaReady} onChange={(event) => { const value = Number(event.target.value); setGain(value); mediaRef.current?.setGain(value); sendControl({ type: 'set_gain', gain: value }) }} /></label>
+            </div>
+            <div className="level-meter" aria-label={`Уровень микрофона ${Math.round(level * 100)}%`}><span style={{ transform: `scaleX(${Math.min(1, level)})` }} /></div>
+          </section>
+
+          <section className="studio-panel sampler-panel">
+            <div className="panel-heading"><span><Disc3 size={18} /> Семплер</span><span className="media-hint">8 пэдов · WAV / MP3</span></div>
+            <div className="pads-grid">
+              {pads.map((pad, index) => (
+                <div className={`pad-wrap ${activePad === index ? 'active' : ''} ${pad.source ? 'loaded' : ''}`} key={index}>
+                  <button type="button" className="sample-pad" onClick={() => void triggerPad(index)} disabled={!mediaReady}>
+                    <span className="pad-number">{String(index + 1).padStart(2, '0')}</span>
+                    <strong>{pad.name || 'Пустой пэд'}</strong>
+                    <small>{pad.source ? 'Нажми для запуска' : 'Загрузить звук'}</small>
+                  </button>
+                  <button type="button" className="pad-upload" onClick={() => fileInputs.current[index]?.click()} aria-label={`Загрузить звук на пэд ${index + 1}`} disabled={!mediaReady}><Upload size={14} /></button>
+                  <input className="visually-hidden" ref={(element) => { fileInputs.current[index] = element }} type="file" accept="audio/wav,audio/x-wav,audio/mpeg" disabled={!mediaReady} onChange={(event) => { void uploadPad(index, event.target.files?.[0]); event.target.value = '' }} />
+                  <input className="pad-volume" aria-label={`Громкость пэда ${index + 1}`} type="range" min={0} max={1.5} step={0.05} value={pad.volume} disabled={!mediaReady} onChange={(event) => { const volume = Number(event.target.value); setPads((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, volume } : item)); mediaRef.current?.setPadVolume(index, volume) }} />
+                </div>
+              ))}
+            </div>
+          </section>
+
+          <section className="studio-panel looper-panel">
+            <div className="panel-heading">
+              <span><Music2 size={18} /> Лупер</span>
+              <span
+                className={`loop-status ${loop.status}`}
+                data-loop-state={loop.status}
+                data-loop-position={loop.position.toFixed(3)}
+                data-loop-duration={loop.duration.toFixed(3)}
+              >
+                {loop.status === 'empty'
+                  ? 'Луп пуст'
+                  : loop.status === 'recording'
+                    ? `Запись · ${loop.position.toFixed(1)} с`
+                    : `${loop.status === 'playing' ? 'Воспроизведение' : 'Пауза'} · ${loop.position.toFixed(1)} / ${loop.duration.toFixed(1)} с`}
+              </span>
+            </div>
+            <div className="looper-content">
+              <div className={`loop-visual ${loop.status}`}><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /></div>
+              <div className="looper-controls">
+                <select aria-label="Источник записи" value={loopSource} onChange={(event) => setLoopSource(event.target.value as 'input' | 'bus')} disabled={!mediaReady || loop.status === 'recording'}>
+                  <option value="input">С входа (мик / лайн)</option>
+                  <option value="bus">С шины (семплер / луп)</option>
+                </select>
+                {loop.status === 'recording' ? <button type="button" className="button button-danger" onClick={() => mediaRef.current?.stopLoop()} disabled={!mediaReady}><Square size={17} />Стоп запись</button> : <button type="button" className="button button-primary" onClick={() => mediaRef.current?.startLoop(loopSource)} disabled={!mediaReady}><Circle size={17} />Запись</button>}
+                <button type="button" className="button button-secondary" onClick={() => mediaRef.current?.toggleLoop()} disabled={!mediaReady || loop.status === 'empty' || loop.status === 'recording'}>{loop.status === 'playing' ? <Pause size={17} /> : <Play size={17} />}{loop.status === 'playing' ? 'Пауза' : 'Пуск'}</button>
+                <button type="button" className="icon-button" onClick={() => mediaRef.current?.clearLoop()} disabled={!mediaReady || loop.status === 'empty'} aria-label="Очистить луп"><Trash2 size={18} /></button>
+              </div>
+            </div>
+          </section>
+        </section>
+
+        <aside className="chat-panel studio-panel">
+          <div className="panel-heading"><span><MessageSquare size={18} /> Чат комнаты</span><span className="media-hint">live</span></div>
+          <div className="chat-messages">
+            {messages.length === 0 ? <div className="chat-empty"><MessageSquare size={28} /><p>Сообщений пока нет.<br />Напишите музыкантам первыми.</p></div> : messages.map((message) => (
+              <div className={`chat-message ${message.from === selfId ? 'own' : ''}`} key={message.id}>
+                <div><strong>{message.fromName}</strong><time>{new Date(message.at * 1000).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })}</time></div>
+                <p>{message.text}</p>
+              </div>
+            ))}
+            <div ref={chatEndRef} />
+          </div>
+          <form className="chat-form" onSubmit={sendChat}>
+            <input aria-label="Сообщение" value={chatInput} onChange={(event) => setChatInput(event.target.value)} placeholder="Сообщение…" maxLength={1000} />
+            <button type="submit" className="button button-primary" disabled={!chatInput.trim() || connection !== 'online'} aria-label="Отправить сообщение"><Send size={18} /></button>
+          </form>
+          <div className="chat-tip"><Download size={14} /> Сообщения живут только во время репетиции</div>
+        </aside>
+      </div>
+    </main>
+  )
+}

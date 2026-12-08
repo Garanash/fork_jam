@@ -11,3 +11,5 @@ JamSpace.app
 JamSpace-macos-arm64.dmg
 /app/node_modules
 /app/dist
+/app/test-results
+/app/playwright-report

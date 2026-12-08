@@ -1,0 +1,134 @@
+import { test, expect, type Browser, type Page } from '@playwright/test'
+
+interface AudioStats {
+  sent: number
+  received: number
+  decoded: number
+}
+
+async function readAudioStats(page: Page): Promise<AudioStats> {
+  const note = page.locator('.network-note')
+  return {
+    sent: Number(await note.getAttribute('data-audio-sent')),
+    received: Number(await note.getAttribute('data-audio-received')),
+    decoded: Number(await note.getAttribute('data-audio-decoded')),
+  }
+}
+
+async function expectAudioFlow(page: Page): Promise<AudioStats> {
+  await expect.poll(async () => {
+    const stats = await readAudioStats(page)
+    return stats.sent > 0 && stats.received > 0 && stats.decoded > 0
+  }, { timeout: 30_000, message: 'Opus должен отправляться, приниматься и декодироваться' }).toBe(true)
+
+  const before = await readAudioStats(page)
+  await expect.poll(async () => {
+    const stats = await readAudioStats(page)
+    return stats.sent > before.sent && stats.received > before.received && stats.decoded > before.decoded
+  }, { timeout: 15_000, message: 'Счётчики Opus должны продолжать расти' }).toBe(true)
+  return readAudioStats(page)
+}
+
+async function readLoopNumber(page: Page, attribute: 'data-loop-position' | 'data-loop-duration') {
+  return Number(await page.locator('.loop-status').getAttribute(attribute))
+}
+
+async function login(browser: Browser, username: string) {
+  const context = await browser.newContext({ permissions: ['microphone', 'camera'] })
+  const page = await context.newPage()
+  await page.goto('/')
+  if (username === 'soundcheck') await page.screenshot({ path: 'test-results/auth-desktop.png', fullPage: true })
+  await page.getByLabel('Логин', { exact: true }).fill(username)
+  await page.getByLabel('Пароль', { exact: true }).fill('test-pass-123')
+  await page.getByRole('button', { name: 'Войти', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Выбери комнату' })).toBeVisible()
+  return { context, page }
+}
+
+async function joinRoom(page: Page, name: string) {
+  const card = page.locator('.room-card').filter({ hasText: name })
+  await expect(card).toBeVisible()
+  await card.getByRole('button', { name: `Войти в комнату ${name}` }).click()
+  await expect(page.locator('.studio-room-title')).toContainText(name)
+  await expect(page.locator('.connection-pill')).toContainText('В сети')
+}
+
+test('два пользователя: комната, чат, микрофон, камера, семплер и лупер', async ({ browser }) => {
+  const errors: string[] = []
+  const roomName = `Web проверка ${Date.now()}`
+  const a = await login(browser, 'soundcheck')
+  const b = await login(browser, 'guitarist')
+  for (const page of [a.page, b.page]) {
+    page.on('pageerror', (error) => errors.push(error.message))
+    page.on('console', (message) => {
+      if (message.type() === 'error') errors.push(message.text())
+    })
+  }
+
+  await a.page.screenshot({ path: 'test-results/rooms-desktop.png', fullPage: true })
+  await a.page.getByLabel('Название комнаты').fill(roomName)
+  await a.page.getByRole('button', { name: 'Создать и войти' }).click()
+  await expect(a.page.locator('.studio-room-title')).toContainText(roomName)
+  await expect(a.page.locator('.connection-pill')).toContainText('В сети')
+
+  await b.page.getByRole('button', { name: 'Обновить' }).click()
+  await joinRoom(b.page, roomName)
+  await expect(a.page.locator('.participant-row')).toHaveCount(2)
+  await expect(b.page.locator('.participant-row')).toHaveCount(2)
+
+  await a.page.getByPlaceholder('Сообщение…').fill('Проверка связи от soundcheck')
+  await a.page.getByRole('button', { name: 'Отправить сообщение' }).click()
+  await expect(b.page.locator('.chat-message')).toContainText('Проверка связи от soundcheck')
+  await b.page.getByPlaceholder('Сообщение…').fill('Принято, guitarist на связи')
+  await b.page.getByRole('button', { name: 'Отправить сообщение' }).click()
+  await expect(a.page.locator('.chat-message').last()).toContainText('Принято, guitarist на связи')
+
+  for (const page of [a.page, b.page]) {
+    await page.getByRole('button', { name: 'Включить микрофон' }).click()
+    await expect(page.getByRole('button', { name: 'Микрофон включён' })).toBeVisible()
+    await page.getByRole('button', { name: 'Включить камеру' }).click()
+    await expect(page.getByRole('button', { name: 'Камера включена' })).toBeVisible()
+  }
+
+  const [audioA, audioB] = await Promise.all([expectAudioFlow(a.page), expectAudioFlow(b.page)])
+  console.log(`Opus counters soundcheck: ${JSON.stringify(audioA)}; guitarist: ${JSON.stringify(audioB)}`)
+
+  await a.page.locator('.sample-pad').first().click()
+  await a.page.getByRole('button', { name: 'Запись', exact: true }).click()
+  await expect(a.page.locator('.loop-status')).toContainText('Запись')
+  await a.page.waitForTimeout(1300)
+  await a.page.getByRole('button', { name: 'Стоп запись' }).click()
+  const loopStatus = a.page.locator('.loop-status')
+  await expect(loopStatus).toHaveAttribute('data-loop-state', 'playing')
+  await expect(loopStatus).toContainText('/')
+  const duration = await readLoopNumber(a.page, 'data-loop-duration')
+  expect(duration).toBeGreaterThan(1.1)
+  expect(duration).toBeLessThan(3)
+
+  await a.page.getByRole('button', { name: 'Пауза' }).click()
+  await expect(loopStatus).toHaveAttribute('data-loop-state', 'paused')
+  const pausedPosition = await readLoopNumber(a.page, 'data-loop-position')
+  await a.page.waitForTimeout(450)
+  expect(await readLoopNumber(a.page, 'data-loop-position')).toBeCloseTo(pausedPosition, 3)
+  expect(await readLoopNumber(a.page, 'data-loop-duration')).toBeCloseTo(duration, 3)
+
+  await a.page.getByRole('button', { name: 'Пуск', exact: true }).click()
+  await expect(loopStatus).toHaveAttribute('data-loop-state', 'playing')
+  await expect.poll(() => readLoopNumber(a.page, 'data-loop-position')).toBeGreaterThan(pausedPosition + 0.05)
+  expect(await readLoopNumber(a.page, 'data-loop-duration')).toBeCloseTo(duration, 3)
+  console.log(`Loop duration: ${duration.toFixed(3)} s; paused at: ${pausedPosition.toFixed(3)} s`)
+
+  await expect(a.page.locator('.video-tile img').first()).toBeVisible()
+  await expect(b.page.locator('.video-tile img').first()).toBeVisible()
+  await a.page.screenshot({ path: 'test-results/studio-desktop.png', fullPage: true })
+
+  await a.page.setViewportSize({ width: 375, height: 812 })
+  await expect(a.page.locator('.sample-pad').first()).toBeVisible()
+  const overflow = await a.page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)
+  expect(overflow).toBe(false)
+  await a.page.screenshot({ path: 'test-results/studio-mobile.png', fullPage: true })
+
+  expect(errors).toEqual([])
+  await a.context.close()
+  await b.context.close()
+})

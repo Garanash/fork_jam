@@ -1,0 +1,130 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    /* Примитивы палитры fork_jam */
+    --fj-ink-950: oklch(0.145 0.008 285);
+    --fj-ink-900: oklch(0.175 0.009 285);
+    --fj-ink-850: oklch(0.205 0.01 285);
+    --fj-ink-800: oklch(0.235 0.011 285);
+    --fj-ink-700: oklch(0.31 0.012 285);
+    --fj-paper: oklch(0.94 0.008 285);
+    --fj-muted: oklch(0.68 0.012 285);
+    --fj-violet: oklch(0.47 0.22 293);
+    --fj-violet-hover: oklch(0.54 0.22 293);
+    --fj-live: oklch(0.8 0.18 155);
+    --fj-danger: oklch(0.67 0.19 25);
+
+    /* Семантические токены */
+    --surface-page: var(--fj-ink-950);
+    --surface-panel: var(--fj-ink-900);
+    --surface-card: var(--fj-ink-850);
+    --surface-control: var(--fj-ink-800);
+    --text-primary: var(--fj-paper);
+    --text-secondary: var(--fj-muted);
+    --action-primary: var(--fj-violet);
+    --status-live: var(--fj-live);
+
+    /* shadcn-совместимость */
+    --background: 240 6% 7%;
+    --foreground: 240 9% 94%;
+    --card: 240 6% 10%;
+    --card-foreground: 240 9% 94%;
+    --popover: 240 6% 10%;
+    --popover-foreground: 240 9% 94%;
+    --primary: 276 72% 47%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 240 5% 15%;
+    --secondary-foreground: 240 9% 94%;
+    --muted: 240 5% 15%;
+    --muted-foreground: 240 5% 68%;
+    --accent: 240 5% 18%;
+    --accent-foreground: 240 9% 94%;
+    --destructive: 0 63% 45%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 240 5% 21%;
+    --input: 240 5% 21%;
+    --ring: 276 72% 58%;
+    --radius: 0.75rem;
+  }
+
+  * {
+    @apply border-border;
+    box-sizing: border-box;
+  }
+
+  html {
+    color-scheme: dark;
+    background: var(--surface-page);
+  }
+
+  body {
+    @apply bg-background text-foreground;
+    margin: 0;
+    min-width: 320px;
+    min-height: 100dvh;
+    font-family: 'Manrope', sans-serif;
+    font-size: 16px;
+    line-height: 1.6;
+    overflow-x: hidden;
+  }
+
+  button,
+  input,
+  textarea,
+  select {
+    font: inherit;
+  }
+
+  button,
+  a,
+  input,
+  textarea,
+  select {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button:not(:disabled),
+  a,
+  input[type='range'],
+  select {
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--fj-violet-hover);
+    outline-offset: 3px;
+  }
+
+  ::selection {
+    color: var(--text-primary);
+    background: var(--fj-violet);
+  }
+
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: var(--fj-ink-700);
+    border-radius: 8px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      scroll-behavior: auto !important;
+      transition-duration: 0.01ms !important;
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+    }
+  }
+}
