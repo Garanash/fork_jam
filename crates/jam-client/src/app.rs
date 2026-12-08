@@ -14,8 +14,16 @@ use crate::sampler::Bus;
 use crate::settings::Settings;
 use crate::video::{self, CameraSystem};
 
-/// Встроенный логотип приложения (JPEG, оранжевая вилка + фиолетовый гриф).
-pub const LOGO_BYTES: &[u8] = include_bytes!("../../../assets/logo.jpg");
+/// Встроенная эмблема приложения (PNG с прозрачным фоном: вилка + гриф-сердце).
+pub const LOGO_BYTES: &[u8] = include_bytes!("../../../assets/emblem.png");
+/// Иконки OAuth-провайдеров.
+pub const GOOGLE_ICON: &[u8] = include_bytes!("../../../assets/google.png");
+pub const YANDEX_ICON: &[u8] = include_bytes!("../../../assets/yandex.png");
+pub const VK_ICON: &[u8] = include_bytes!("../../../assets/vk.png");
+
+/// Фирменные цвета логотипа.
+const BRAND_ORANGE: egui::Color32 = egui::Color32::from_rgb(234, 88, 12);
+const BRAND_PURPLE: egui::Color32 = egui::Color32::from_rgb(147, 0, 211);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -80,7 +88,7 @@ pub struct JamApp {
     remote_tex: HashMap<UserId, egui::TextureHandle>,
 
     // --- брендинг ---
-    logo_tex: Option<egui::TextureHandle>,
+    textures: HashMap<&'static str, egui::TextureHandle>,
 }
 
 impl JamApp {
@@ -144,7 +152,7 @@ impl JamApp {
             camera: None,
             own_tex: None,
             remote_tex: HashMap::new(),
-            logo_tex: None,
+            textures: HashMap::new(),
         }
     }
 
@@ -393,147 +401,214 @@ impl JamApp {
 
     // ---------- экраны ----------
 
-    /// Текстура логотипа (ленивая загрузка из встроенных байтов).
-    fn logo_texture(&mut self, ui: &egui::Ui) -> &egui::TextureHandle {
-        self.logo_tex.get_or_insert_with(|| {
-            let img = image::load_from_memory(LOGO_BYTES)
-                .expect("логотип должен декодироваться")
-                .to_rgba8();
-            let (w, h) = (img.width() as usize, img.height() as usize);
-            let color = egui::ColorImage::from_rgba_unmultiplied([w, h], &img.into_raw());
-            ui.ctx().load_texture("logo", color, egui::TextureOptions::LINEAR)
-        })
+    /// Текстура из встроенных байтов (ленивая загрузка, кэш по имени).
+    fn tex(&mut self, ui: &egui::Ui, name: &'static str, bytes: &[u8]) -> egui::TextureHandle {
+        self.textures
+            .entry(name)
+            .or_insert_with(|| {
+                let img = image::load_from_memory(bytes)
+                    .expect("встроенная картинка должна декодироваться")
+                    .to_rgba8();
+                let (w, h) = (img.width() as usize, img.height() as usize);
+                let color = egui::ColorImage::from_rgba_unmultiplied([w, h], &img.into_raw());
+                ui.ctx().load_texture(name, color, egui::TextureOptions::LINEAR)
+            })
+            .clone()
+    }
+
+    /// Стилизованное название: «Fork» оранжевым + «Jam» фиолетовым.
+    fn brand_title(&self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.label(
+                egui::RichText::new("Fork")
+                    .size(30.0)
+                    .strong()
+                    .color(BRAND_ORANGE),
+            );
+            ui.label(
+                egui::RichText::new("Jam")
+                    .size(30.0)
+                    .strong()
+                    .color(BRAND_PURPLE),
+            );
+        });
     }
 
     fn ui_login(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default().show(ui, |ui| {
             ui.vertical_centered(|ui| {
-                ui.add_space(20.0);
-                let tex = self.logo_texture(ui).clone();
-                ui.add(egui::Image::new(&tex).max_width(220.0));
-                ui.add_space(6.0);
-                ui.heading("fork_jam — онлайн-репетиции");
-                ui.add_space(10.0);
-            });
+                ui.add_space(26.0);
 
-            ui.columns(3, |cols| {
-                cols[0].add_space(1.0);
-                let ui = &mut cols[1];
+                // Эмблема без фона.
+                let emblem = self.tex(ui, "emblem", LOGO_BYTES);
+                ui.add(egui::Image::new(&emblem).max_width(170.0));
+                ui.add_space(4.0);
+                self.brand_title(ui);
+                ui.label(
+                    egui::RichText::new("онлайн-репетиции с минимальной задержкой")
+                        .weak()
+                        .size(13.0),
+                );
+                ui.add_space(16.0);
 
-                ui.horizontal(|ui| {
-                    ui.label("Сервер:");
-                    if ui
-                        .add(egui::TextEdit::singleline(&mut self.settings.server_url)
-                            .desired_width(220.0))
-                        .changed()
-                    {
-                        self.settings.save();
-                    }
-                });
-                ui.add_space(8.0);
+                // Карточка входа фиксированной ширины.
+                egui::Frame::group(ui.style())
+                    .inner_margin(egui::Margin::symmetric(20, 16))
+                    .show(ui, |ui| {
+                        ui.set_width(320.0);
 
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(!self.login_tab_token, "Логин / пароль")
-                        .clicked()
-                    {
-                        self.login_tab_token = false;
-                    }
-                    if ui
-                        .selectable_label(self.login_tab_token, "Вход по токену")
-                        .clicked()
-                    {
-                        self.login_tab_token = true;
-                    }
-                });
-                ui.separator();
+                        // Сервер.
+                        ui.horizontal(|ui| {
+                            ui.label("Сервер:");
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.settings.server_url)
+                                        .desired_width(f32::INFINITY),
+                                )
+                                .changed()
+                            {
+                                self.settings.save();
+                            }
+                        });
+                        ui.add_space(10.0);
 
-                if !self.login_tab_token {
-                    ui.horizontal(|ui| {
-                        ui.label("Логин:  ");
-                        ui.text_edit_singleline(&mut self.username);
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Пароль:");
-                        ui.add(egui::TextEdit::singleline(&mut self.password).password(true));
-                    });
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Войти").clicked() {
-                            self.settings.username = self.username.clone();
-                            self.settings.save();
-                            self.status = "Вход…".to_string();
-                            self.net.send(NetCmd::Login {
-                                server: self.settings.server_url.clone(),
-                                username: self.username.clone(),
-                                password: self.password.clone(),
-                            });
-                        }
-                        if ui.button("Зарегистрироваться").clicked() {
-                            self.settings.username = self.username.clone();
-                            self.settings.save();
-                            self.status = "Регистрация…".to_string();
-                            self.net.send(NetCmd::Register {
-                                server: self.settings.server_url.clone(),
-                                username: self.username.clone(),
-                                password: self.password.clone(),
-                            });
-                        }
-                    });
-                } else {
-                    ui.label("Завершите вход в браузере, скопируйте токен и вставьте его:");
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.token_input)
-                            .desired_rows(3)
-                            .desired_width(f32::INFINITY),
-                    );
-                    if ui.button("Войти по токену").clicked() {
-                        let token = self.token_input.trim().to_string();
-                        if token.is_empty() {
-                            self.status = "Вставьте токен".to_string();
-                        } else {
-                            self.status = "Проверка токена…".to_string();
-                            self.net.send(NetCmd::LoginWithToken {
-                                server: self.settings.server_url.clone(),
-                                token,
-                            });
-                        }
-                    }
-                }
+                        // Вкладки.
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(!self.login_tab_token, "Логин / пароль")
+                                .clicked()
+                            {
+                                self.login_tab_token = false;
+                            }
+                            if ui
+                                .selectable_label(self.login_tab_token, "Вход по токену")
+                                .clicked()
+                            {
+                                self.login_tab_token = true;
+                            }
+                        });
+                        ui.separator();
 
-                ui.add_space(14.0);
-                ui.separator();
-                ui.label("Вход через соцсети:");
-                ui.horizontal(|ui| {
-                    for (id, label) in [
-                        ("google", "Войти через Google"),
-                        ("yandex", "Войти через Яндекс"),
-                        ("vk", "Войти через ВК"),
-                    ] {
-                        if ui.button(label).clicked() {
-                            let url = format!(
-                                "{}/auth/oauth/{id}/start",
-                                self.settings.server_url.trim_end_matches('/')
-                            );
-                            match open::that(&url) {
-                                Ok(()) => {
-                                    self.login_tab_token = true;
-                                    self.status = "Завершите вход в браузере, затем вставьте токен"
-                                        .to_string();
+                        if !self.login_tab_token {
+                            egui::Grid::new("login_grid")
+                                .num_columns(2)
+                                .spacing([8.0, 8.0])
+                                .show(ui, |ui| {
+                                    ui.label("Логин:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.username)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                    ui.end_row();
+                                    ui.label("Пароль:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.password)
+                                            .password(true)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                    ui.end_row();
+                                });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                let login_btn = egui::Button::new(
+                                    egui::RichText::new("Войти").strong(),
+                                )
+                                .fill(BRAND_PURPLE);
+                                if ui.add_sized([150.0, 30.0], login_btn).clicked() {
+                                    self.settings.username = self.username.clone();
+                                    self.settings.save();
+                                    self.status = "Вход…".to_string();
+                                    self.net.send(NetCmd::Login {
+                                        server: self.settings.server_url.clone(),
+                                        username: self.username.clone(),
+                                        password: self.password.clone(),
+                                    });
                                 }
-                                Err(e) => {
-                                    self.status = format!("Не удалось открыть браузер: {e}");
+                                if ui
+                                    .add_sized([150.0, 30.0], egui::Button::new("Регистрация"))
+                                    .clicked()
+                                {
+                                    self.settings.username = self.username.clone();
+                                    self.settings.save();
+                                    self.status = "Регистрация…".to_string();
+                                    self.net.send(NetCmd::Register {
+                                        server: self.settings.server_url.clone(),
+                                        username: self.username.clone(),
+                                        password: self.password.clone(),
+                                    });
+                                }
+                            });
+                        } else {
+                            ui.label("Завершите вход в браузере, скопируйте токен и вставьте его:");
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.token_input)
+                                    .desired_rows(3)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add_space(4.0);
+                            if ui
+                                .add_sized(
+                                    [f32::INFINITY, 28.0],
+                                    egui::Button::new("Войти по токену"),
+                                )
+                                .clicked()
+                            {
+                                let token = self.token_input.trim().to_string();
+                                if token.is_empty() {
+                                    self.status = "Вставьте токен".to_string();
+                                } else {
+                                    self.status = "Проверка токена…".to_string();
+                                    self.net.send(NetCmd::LoginWithToken {
+                                        server: self.settings.server_url.clone(),
+                                        token,
+                                    });
                                 }
                             }
                         }
-                    }
-                });
 
-                ui.add_space(10.0);
+                        ui.add_space(12.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("Или войти через:").weak());
+                        ui.add_space(4.0);
+
+                        // OAuth-кнопки с иконками провайдеров.
+                        for (id, label, icon, tex_name) in [
+                            ("google", "Войти через Google", GOOGLE_ICON, "ic_google"),
+                            ("yandex", "Войти через Яндекс", YANDEX_ICON, "ic_yandex"),
+                            ("vk", "Войти через ВК", VK_ICON, "ic_vk"),
+                        ] {
+                            let tex = self.tex(ui, tex_name, icon);
+                            let img = egui::Image::new(&tex)
+                                .fit_to_exact_size(egui::vec2(18.0, 18.0));
+                            let btn = egui::Button::image_and_text(img, label);
+                            if ui.add_sized([f32::INFINITY, 30.0], btn).clicked() {
+                                let url = format!(
+                                    "{}/auth/oauth/{id}/start",
+                                    self.settings.server_url.trim_end_matches('/')
+                                );
+                                match open::that(&url) {
+                                    Ok(()) => {
+                                        self.login_tab_token = true;
+                                        self.status =
+                                            "Завершите вход в браузере, затем вставьте токен"
+                                                .to_string();
+                                    }
+                                    Err(e) => {
+                                        self.status =
+                                            format!("Не удалось открыть браузер: {e}");
+                                    }
+                                }
+                            }
+                            ui.add_space(4.0);
+                        }
+                    });
+
+                ui.add_space(8.0);
                 if !self.status.is_empty() {
                     ui.colored_label(egui::Color32::LIGHT_BLUE, &self.status);
                 }
-                cols[2].add_space(1.0);
             });
         });
     }
