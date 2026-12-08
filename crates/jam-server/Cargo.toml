@@ -16,6 +16,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 bytes = { workspace = true }
+dotenvy = "0.15"
 
 axum = { version = "0.8", features = ["ws"] }
 futures-util = "0.3"

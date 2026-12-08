@@ -2375,6 +2375,7 @@ dependencies = [
  "axum",
  "bytes",
  "dashmap",
+ "dotenvy",
  "futures-util",
  "jam-core",
  "jsonwebtoken",
