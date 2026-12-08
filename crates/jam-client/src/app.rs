@@ -31,7 +31,10 @@ mod theme {
     pub const MUTED: Color32 = Color32::from_rgb(148, 150, 163);
     pub const ACCENT: Color32 = Color32::from_rgb(126, 34, 206); // приглушённый фиолетовый
     pub const BTN_NEUTRAL: Color32 = Color32::from_rgb(38, 40, 48);
+    pub const BTN_NEUTRAL_HOVER: Color32 = Color32::from_rgb(48, 50, 60);
     pub const BTN_NEUTRAL_BORDER: Color32 = Color32::from_rgb(62, 64, 76);
+    pub const BTN_NEUTRAL_BORDER_HI: Color32 = Color32::from_rgb(88, 90, 104);
+    pub const INPUT_BG: Color32 = Color32::from_rgb(23, 24, 30);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,8 +105,23 @@ pub struct JamApp {
 
 impl JamApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        // Строгая тёмная тема во всём приложении.
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        // Строгая тёмная тема во всём приложении — принудительно,
+        // независимо от системной темы ОС (иначе поля ввода белые).
+        cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
+        let mut v = egui::Visuals::dark();
+        v.panel_fill = theme::BG;
+        v.window_fill = theme::CARD;
+        v.extreme_bg_color = theme::INPUT_BG; // фон полей ввода
+        v.faint_bg_color = egui::Color32::from_rgb(30, 31, 38);
+        v.widgets.inactive.weak_bg_fill = theme::INPUT_BG;
+        v.widgets.inactive.bg_fill = theme::BTN_NEUTRAL;
+        v.widgets.inactive.fg_stroke.color = theme::TEXT;
+        v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(30, 31, 38);
+        v.widgets.hovered.bg_fill = theme::BTN_NEUTRAL_HOVER;
+        v.widgets.active.bg_fill = theme::BTN_NEUTRAL_HOVER;
+        v.selection.bg_fill = theme::ACCENT;
+        cc.egui_ctx.set_visuals_of(egui::Theme::Dark, v.clone());
+        cc.egui_ctx.set_visuals_of(egui::Theme::Light, v);
         let rt = tokio::runtime::Runtime::new().expect("не удалось создать tokio runtime");
         let net = NetHandle::spawn(rt.handle());
         let settings = Settings::load();
@@ -427,6 +445,97 @@ impl JamApp {
             .clone()
     }
 
+    /// OAuth-кнопка, нарисованная вручную: иконка слева, текст по центру.
+    /// (в egui 0.38 `Button::image_and_text` не рисует иконку надёжно,
+    /// поэтому берём painter — полный контроль над результатом.)
+    fn oauth_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        tex_name: &'static str,
+        icon: &[u8],
+        label: &str,
+        size: egui::Vec2,
+    ) -> bool {
+        let tex = self.tex(ui, tex_name, icon);
+        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let fill = if resp.hovered() {
+            theme::BTN_NEUTRAL_HOVER
+        } else {
+            theme::BTN_NEUTRAL
+        };
+        let border = if resp.hovered() {
+            theme::BTN_NEUTRAL_BORDER_HI
+        } else {
+            theme::BTN_NEUTRAL_BORDER
+        };
+        let p = ui.painter();
+        p.rect(
+            rect,
+            egui::CornerRadius::same(8),
+            fill,
+            egui::Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+        let icon_side = 20.0;
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 16.0 + icon_side / 2.0, rect.center().y),
+            egui::Vec2::splat(icon_side),
+        );
+        p.image(
+            tex.id(),
+            icon_rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+        // Текст по центру кнопки с небольшим сдвигом вправо под иконку.
+        p.text(
+            rect.center() + egui::vec2(10.0, 0.0),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(13.5),
+            theme::TEXT,
+        );
+        resp.clicked()
+    }
+
+    /// Разделитель «─── или войти через ───» на всю ширину w.
+    fn oauth_divider(ui: &mut egui::Ui, w: f32) {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 18.0), egui::Sense::hover());
+        let p = ui.painter();
+        let galley = p.layout_no_wrap(
+            "или войти через".to_string(),
+            egui::FontId::proportional(12.0),
+            theme::MUTED,
+        );
+        let tw = galley.size().x;
+        let cy = rect.center().y;
+        let mid = rect.center().x;
+        let gap = 10.0;
+        let stroke = egui::Stroke::new(1.0, theme::CARD_BORDER);
+        p.line_segment(
+            [
+                egui::pos2(rect.left(), cy),
+                egui::pos2(mid - tw / 2.0 - gap, cy),
+            ],
+            stroke,
+        );
+        p.line_segment(
+            [
+                egui::pos2(mid + tw / 2.0 + gap, cy),
+                egui::pos2(rect.right(), cy),
+            ],
+            stroke,
+        );
+        p.galley(
+            egui::pos2(mid - tw / 2.0, cy - galley.size().y / 2.0),
+            galley,
+            theme::MUTED,
+        );
+    }
+
     fn ui_login(&mut self, ui: &mut egui::Ui) {
         let frame = egui::Frame::new().fill(theme::BG);
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
@@ -453,14 +562,21 @@ impl JamApp {
                 );
                 ui.add_space(20.0);
 
-                // Карточка входа.
-                egui::Frame::new()
-                    .fill(theme::CARD)
-                    .stroke(egui::Stroke::new(1.0, theme::CARD_BORDER))
-                    .corner_radius(egui::CornerRadius::same(12))
-                    .inner_margin(egui::Margin::symmetric(22, 20))
-                    .show(ui, |ui| {
-                        ui.set_width(320.0);
+                // Карточка входа: фиксированная ширина, строго по центру окна.
+                const CARD_W: f32 = 340.0;
+                let pad = ((ui.available_width() - CARD_W - 44.0) / 2.0).max(0.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(pad);
+                    egui::Frame::new()
+                        .fill(theme::CARD)
+                        .stroke(egui::Stroke::new(1.0, theme::CARD_BORDER))
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(22, 20))
+                        .show(ui, |ui| {
+                            ui.set_width(CARD_W);
+                            // Внутри карточки — выравнивание влево (по умолчанию в
+                            // egui дочерние виджеты центрируются, отсюда «прыгающие» лейблы).
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
 
                         // Сервер — компактная строка сверху.
                         ui.horizontal(|ui| {
@@ -502,7 +618,7 @@ impl JamApp {
                                     },
                                 ))
                                 .corner_radius(egui::CornerRadius::same(7));
-                                ui.add_sized([154.0, 28.0], btn)
+                                ui.add_sized([167.0, 28.0], btn)
                             };
                             if seg(ui, "Логин / пароль", !self.login_tab_token).clicked() {
                                 self.login_tab_token = false;
@@ -542,10 +658,7 @@ impl JamApp {
                             )
                             .fill(theme::ACCENT)
                             .corner_radius(egui::CornerRadius::same(8));
-                            if ui
-                                .add_sized([f32::INFINITY, 32.0], primary)
-                                .clicked()
-                            {
+                            if ui.add_sized([CARD_W, 34.0], primary).clicked() {
                                 self.settings.username = self.username.clone();
                                 self.settings.save();
                                 self.status = "Вход…".to_string();
@@ -562,10 +675,7 @@ impl JamApp {
                             .fill(theme::BTN_NEUTRAL)
                             .stroke(egui::Stroke::new(1.0, theme::BTN_NEUTRAL_BORDER))
                             .corner_radius(egui::CornerRadius::same(8));
-                            if ui
-                                .add_sized([f32::INFINITY, 32.0], secondary)
-                                .clicked()
-                            {
+                            if ui.add_sized([CARD_W, 34.0], secondary).clicked() {
                                 self.settings.username = self.username.clone();
                                 self.settings.save();
                                 self.status = "Регистрация…".to_string();
@@ -597,10 +707,7 @@ impl JamApp {
                             )
                             .fill(theme::ACCENT)
                             .corner_radius(egui::CornerRadius::same(8));
-                            if ui
-                                .add_sized([f32::INFINITY, 32.0], primary)
-                                .clicked()
-                            {
+                            if ui.add_sized([CARD_W, 34.0], primary).clicked() {
                                 let token = self.token_input.trim().to_string();
                                 if token.is_empty() {
                                     self.status = "Вставьте токен".to_string();
@@ -615,39 +722,22 @@ impl JamApp {
                         }
 
                         ui.add_space(16.0);
-                        // Разделитель «или».
-                        ui.horizontal(|ui| {
-                            let h = ui.available_height();
-                            let _ = h;
-                            ui.separator();
-                            ui.label(
-                                egui::RichText::new("или войти через")
-                                    .color(theme::MUTED)
-                                    .size(12.0),
-                            );
-                            ui.separator();
-                        });
-                        ui.add_space(8.0);
+                        Self::oauth_divider(ui, CARD_W);
+                        ui.add_space(10.0);
 
-                        // OAuth-кнопки с иконками провайдеров.
+                        // OAuth-кнопки с иконками провайдеров (ручная отрисовка).
                         for (id, label, icon, tex_name) in [
                             ("google", "Google", GOOGLE_ICON, "ic_google"),
                             ("yandex", "Яндекс", YANDEX_ICON, "ic_yandex"),
                             ("vk", "ВКонтакте", VK_ICON, "ic_vk"),
                         ] {
-                            let tex = self.tex(ui, tex_name, icon);
-                            let img = egui::Image::new(&tex)
-                                .fit_to_exact_size(egui::vec2(20.0, 20.0));
-                            let btn = egui::Button::image_and_text(
-                                img,
-                                egui::RichText::new(label)
-                                    .size(13.5)
-                                    .color(theme::TEXT),
-                            )
-                            .fill(theme::BTN_NEUTRAL)
-                            .stroke(egui::Stroke::new(1.0, theme::BTN_NEUTRAL_BORDER))
-                            .corner_radius(egui::CornerRadius::same(8));
-                            if ui.add_sized([f32::INFINITY, 34.0], btn).clicked() {
+                            if self.oauth_button(
+                                ui,
+                                tex_name,
+                                icon,
+                                label,
+                                egui::vec2(CARD_W, 36.0),
+                            ) {
                                 let url = format!(
                                     "{}/auth/oauth/{id}/start",
                                     self.settings.server_url.trim_end_matches('/')
@@ -667,6 +757,8 @@ impl JamApp {
                             }
                             ui.add_space(6.0);
                         }
+                            });
+                        });
                     });
 
                 ui.add_space(10.0);
