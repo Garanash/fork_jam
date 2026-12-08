@@ -22,6 +22,8 @@ pub struct Config {
     pub google: Option<OauthCreds>,
     pub yandex: Option<OauthCreds>,
     pub vk: Option<OauthCreds>,
+    /// Сервисный ключ VK ID для конфиденциального серверного обмена кода.
+    pub vk_service_token: Option<String>,
 }
 
 fn env(key: &str) -> Option<String> {
@@ -62,6 +64,7 @@ impl Config {
             google: oauth_creds("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"),
             yandex: oauth_creds("YANDEX_CLIENT_ID", "YANDEX_CLIENT_SECRET"),
             vk: oauth_creds("VK_CLIENT_ID", "VK_CLIENT_SECRET"),
+            vk_service_token: env("VK_SERVICE_TOKEN"),
         }
     }
 

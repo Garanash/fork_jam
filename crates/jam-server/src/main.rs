@@ -13,7 +13,6 @@ mod rooms;
 mod ws;
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use axum::routing::{get, post};
 use axum::Router;
@@ -29,8 +28,8 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub db: sqlx::SqlitePool,
     pub rooms: RoomStore,
-    /// Одноразовые OAuth state -> (provider, момент создания).
-    pub oauth_states: Arc<DashMap<String, (String, Instant)>>,
+    /// Одноразовые OAuth state с временем создания и PKCE-данными VK ID.
+    pub oauth_states: Arc<DashMap<String, oauth::OauthState>>,
     pub relay: RelayTable,
     pub http: reqwest::Client,
 }
@@ -90,8 +89,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/ws/room/{id}", get(ws::ws_handler))
         .with_state(state.clone());
 
-    let listener =
-        tokio::net::TcpListener::bind(("0.0.0.0", state.config.http_port)).await?;
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", state.config.http_port)).await?;
     tracing::info!(port = state.config.http_port, "HTTP слушает");
     axum::serve(listener, app).await?;
     Ok(())

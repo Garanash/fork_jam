@@ -8,7 +8,10 @@ use std::time::{Duration, Instant};
 
 use axum::extract::{Path, Query, State};
 use axum::response::{Html, IntoResponse, Redirect};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use rand_core::{OsRng, RngCore};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::auth;
 use crate::config::OauthCreds;
@@ -17,6 +20,13 @@ use crate::error::AppError;
 use crate::AppState;
 
 const STATE_TTL: Duration = Duration::from_secs(600);
+
+/// Состояние одной OAuth-попытки. Для VK ID дополнительно хранит PKCE verifier.
+pub struct OauthState {
+    provider: String,
+    created_at: Instant,
+    vk_code_verifier: Option<String>,
+}
 
 fn validate_provider(provider: &str) -> Result<(), AppError> {
     if jam_core::auth::OAUTH_PROVIDERS.contains(&provider) {
@@ -45,13 +55,29 @@ pub async fn start(
 ) -> Result<Redirect, AppError> {
     validate_provider(&provider)?;
     let creds = creds(&state, &provider)?;
+    if provider == "vk" && state.config.vk_service_token.is_none() {
+        return Err(AppError::not_implemented(
+            "VK ID не настроен: задайте VK_SERVICE_TOKEN",
+        ));
+    }
     let redirect_uri = state.config.redirect_uri(&provider);
 
     // Защита от CSRF: случайный state, проверяется в callback.
     let oauth_state = uuid::Uuid::new_v4().to_string();
-    state
-        .oauth_states
-        .insert(oauth_state.clone(), (provider.clone(), Instant::now()));
+    let (vk_code_verifier, vk_code_challenge) = if provider == "vk" {
+        let (verifier, challenge) = generate_vk_pkce();
+        (Some(verifier), Some(challenge))
+    } else {
+        (None, None)
+    };
+    state.oauth_states.insert(
+        oauth_state.clone(),
+        OauthState {
+            provider: provider.clone(),
+            created_at: Instant::now(),
+            vk_code_verifier,
+        },
+    );
 
     let url = match provider.as_str() {
         "google" => format!(
@@ -70,11 +96,13 @@ pub async fn start(
             urlenc(&oauth_state),
         ),
         "vk" => format!(
-            "https://oauth.vk.com/authorize?response_type=code\
-             &client_id={}&redirect_uri={}&scope=email&state={}",
+            "https://id.vk.ru/authorize?response_type=code\
+             &client_id={}&redirect_uri={}&state={}\
+             &code_challenge={}&code_challenge_method=S256",
             urlenc(&creds.client_id),
             urlenc(&redirect_uri),
             urlenc(&oauth_state),
+            urlenc(vk_code_challenge.as_deref().expect("VK PKCE challenge")),
         ),
         _ => unreachable!(),
     };
@@ -85,17 +113,48 @@ pub async fn start(
 pub struct CallbackQuery {
     pub code: Option<String>,
     pub state: Option<String>,
+    pub device_id: Option<String>,
+    pub payload: Option<String>,
+    #[serde(rename = "type")]
+    pub kind: Option<String>,
     pub error: Option<String>,
     pub error_description: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct VkCallbackPayload {
+    code: Option<String>,
+    state: Option<String>,
+    device_id: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
 }
 
 /// GET /auth/oauth/{provider}/callback?code=...&state=...
 pub async fn callback(
     State(state): State<AppState>,
     Path(provider): Path<String>,
-    Query(q): Query<CallbackQuery>,
+    Query(mut q): Query<CallbackQuery>,
 ) -> Result<impl IntoResponse, AppError> {
     validate_provider(&provider)?;
+
+    // VK ID для Web возвращает payload с URL-encoded JSON; прямую query-форму
+    // оставляем как совместимый вариант.
+    if provider == "vk" {
+        if let Some(payload) = q.payload.take() {
+            let parsed: VkCallbackPayload = serde_json::from_str(&payload)
+                .map_err(|_| AppError::bad_request("некорректный payload VK ID"))?;
+            if parsed.kind.as_deref() != Some("code_v2") {
+                return Err(AppError::unauthorized("неожиданный тип ответа VK ID"));
+            }
+            q.code = parsed.code;
+            q.state = parsed.state;
+            q.device_id = parsed.device_id;
+        }
+        if q.kind.as_deref().is_some_and(|kind| kind != "code_v2") {
+            return Err(AppError::unauthorized("неожиданный тип ответа VK ID"));
+        }
+    }
 
     if let Some(err) = q.error {
         let desc = q.error_description.unwrap_or_default();
@@ -111,10 +170,18 @@ pub async fn callback(
         .ok_or_else(|| AppError::bad_request("отсутствует параметр state"))?;
 
     // Проверка state (одноразовый, с TTL).
-    match state.oauth_states.remove(&oauth_state) {
-        Some((_, (p, at))) if p == provider && at.elapsed() < STATE_TTL => {}
-        _ => return Err(AppError::unauthorized("недействительный или истёкший state")),
-    }
+    let oauth_attempt = match state.oauth_states.remove(&oauth_state) {
+        Some((_, attempt))
+            if attempt.provider == provider && attempt.created_at.elapsed() < STATE_TTL =>
+        {
+            attempt
+        }
+        _ => {
+            return Err(AppError::unauthorized(
+                "недействительный или истёкший state",
+            ))
+        }
+    };
 
     let creds = creds(&state, &provider)?;
     let client = &state.http;
@@ -198,23 +265,46 @@ pub async fn callback(
             (info.id, name)
         }
         "vk" => {
+            let code_verifier = oauth_attempt
+                .vk_code_verifier
+                .as_deref()
+                .ok_or_else(|| AppError::unauthorized("отсутствует PKCE verifier VK ID"))?;
+            let device_id = q
+                .device_id
+                .as_deref()
+                .ok_or_else(|| AppError::bad_request("отсутствует device_id VK ID"))?;
+            let service_token = state
+                .config
+                .vk_service_token
+                .as_deref()
+                .ok_or_else(|| AppError::not_implemented("задайте VK_SERVICE_TOKEN"))?;
+
             let token: VkTokenResp = client
-                .get("https://oauth.vk.com/access_token")
-                .query(&[
-                    ("client_id", creds.client_id.as_str()),
-                    ("client_secret", creds.client_secret.as_str()),
+                .post("https://id.vk.ru/oauth2/auth")
+                .form(&[
+                    ("grant_type", "authorization_code"),
                     ("code", code.as_str()),
+                    ("code_verifier", code_verifier),
+                    ("client_id", creds.client_id.as_str()),
+                    ("device_id", device_id),
                     ("redirect_uri", redirect_uri.as_str()),
+                    ("state", oauth_state.as_str()),
+                    ("service_token", service_token),
                 ])
                 .send()
                 .await
                 .map_err(AppError::internal)?
-                .json::<VkTokenResp>()
+                .json()
                 .await
                 .map_err(AppError::internal)?;
             if let Some(err) = token.error {
                 let desc = token.error_description.unwrap_or_default();
-                return Err(AppError::unauthorized(format!("обмен кода у vk: {err} {desc}")));
+                return Err(AppError::unauthorized(format!(
+                    "обмен кода у vk: {err} {desc}"
+                )));
+            }
+            if token.state.as_deref() != Some(oauth_state.as_str()) {
+                return Err(AppError::unauthorized("VK ID не подтвердил state"));
             }
             let access_token = token
                 .access_token
@@ -223,12 +313,11 @@ pub async fn callback(
                 .user_id
                 .ok_or_else(|| AppError::unauthorized("vk не вернул user_id"))?;
 
-            let info: VkUsersGetResp = client
-                .get("https://api.vk.com/method/users.get")
-                .query(&[
-                    ("user_ids", user_id.to_string()),
-                    ("access_token", access_token),
-                    ("v", "5.131".to_string()),
+            let info: VkUserInfoResp = client
+                .post("https://id.vk.ru/oauth2/user_info")
+                .form(&[
+                    ("client_id", creds.client_id.as_str()),
+                    ("access_token", access_token.as_str()),
                 ])
                 .send()
                 .await
@@ -236,17 +325,30 @@ pub async fn callback(
                 .json()
                 .await
                 .map_err(AppError::internal)?;
-
-            let name = info
-                .response
-                .and_then(|mut v| {
-                    v.drain(..).next().map(|u| {
-                        format!("{} {}", u.first_name, u.last_name).trim().to_string()
-                    })
-                })
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("vk-{user_id}"));
-            (user_id.to_string(), name)
+            if let Some(err) = info.error {
+                let desc = info.error_description.unwrap_or_default();
+                return Err(AppError::unauthorized(format!(
+                    "vk user_info: {err} {desc}"
+                )));
+            }
+            let user = info
+                .user
+                .ok_or_else(|| AppError::unauthorized("vk не вернул профиль"))?;
+            let full_name = format!("{} {}", user.first_name, user.last_name);
+            let full_name = full_name.trim();
+            let name = if full_name.is_empty() {
+                user.email
+                    .clone()
+                    .unwrap_or_else(|| format!("vk-{user_id}"))
+            } else {
+                full_name.to_string()
+            };
+            let oauth_id = if user.user_id.is_empty() {
+                user_id.to_string()
+            } else {
+                user.user_id
+            };
+            (oauth_id, name)
         }
         _ => unreachable!(),
     };
@@ -314,6 +416,15 @@ fn html_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// PKCE для VK ID: 32 случайных байта -> 43-символьный verifier и S256 challenge.
+fn generate_vk_pkce() -> (String, String) {
+    let mut random = [0_u8; 32];
+    OsRng.fill_bytes(&mut random);
+    let verifier = URL_SAFE_NO_PAD.encode(random);
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    (verifier, challenge)
+}
+
 /// Минимальное percent-encoding (без лишней зависимости).
 fn urlenc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -352,17 +463,42 @@ struct YandexUserInfo {
 struct VkTokenResp {
     access_token: Option<String>,
     user_id: Option<i64>,
+    state: Option<String>,
     error: Option<String>,
     error_description: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct VkUsersGetResp {
-    response: Option<Vec<VkUser>>,
+struct VkUserInfoResp {
+    user: Option<VkUser>,
+    error: Option<String>,
+    error_description: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct VkUser {
+    user_id: String,
     first_name: String,
     last_name: String,
+    email: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vk_pkce_uses_random_verifier_and_s256_challenge() {
+        let (verifier, challenge) = generate_vk_pkce();
+        let (other_verifier, _) = generate_vk_pkce();
+
+        assert_eq!(verifier.len(), 43);
+        assert_eq!(challenge.len(), 43);
+        assert_ne!(verifier, other_verifier);
+        assert_eq!(URL_SAFE_NO_PAD.decode(&challenge).unwrap().len(), 32);
+        assert_eq!(
+            challenge,
+            URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+        );
+    }
 }
