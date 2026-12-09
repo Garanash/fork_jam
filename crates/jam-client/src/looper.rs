@@ -126,10 +126,39 @@ impl Looper {
         if self.recording {
             format!("Запись… {:.1} с", self.len_seconds())
         } else if self.has_loop() {
-            let state = if self.playing { "играет" } else { "пауза" };
+            let state = if self.playing {
+                "играет"
+            } else {
+                "пауза"
+            };
             format!("Луп {:.1} с — {state}", self.len_seconds())
         } else {
             "Луп пуст".to_string()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_recording_does_not_duplicate_local_bus() {
+        let mut looper = Looper::new();
+        looper.source = RecordSource::Input;
+        looper.start_record();
+        looper.capture_input(&[0.1, -0.1]);
+        looper.capture(&[0.8, 0.8]);
+        assert_eq!(looper.buffer, vec![0.1, -0.1]);
+    }
+
+    #[test]
+    fn bus_recording_does_not_include_input_tap() {
+        let mut looper = Looper::new();
+        looper.source = RecordSource::Bus;
+        looper.start_record();
+        looper.capture_input(&[0.1, -0.1]);
+        looper.capture(&[0.8, 0.8]);
+        assert_eq!(looper.buffer, vec![0.8, 0.8]);
     }
 }

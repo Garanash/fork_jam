@@ -23,7 +23,9 @@ use crate::AppState;
 
 const HELLO_INTERVAL: Duration = Duration::from_secs(5);
 /// При переполнении новые пакеты отбрасываются: очередь не накапливает задержку.
-const OUTBOUND_QUEUE_CAPACITY: usize = 32;
+/// Не более ~60 мс аудио в очереди: при перегрузке лучше потерять устаревший
+/// пакет, чем накапливать слышимое отставание от других участников.
+const OUTBOUND_QUEUE_CAPACITY: usize = 12;
 const MAX_AUDIO_PAYLOAD: usize = 1024;
 const MAX_VIDEO_PAYLOAD: usize = 1300;
 const UDP_BUFFER_SIZE: usize = 64 * 1024;

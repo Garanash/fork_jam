@@ -141,10 +141,16 @@ impl JamApp {
         // Канал Opus-кадров: приёмник отдаём сети сразу (до появления движка),
         // передатчик уйдёт в engine.start_capture при входе в комнату.
         let (audio_tx, audio_rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
-        net.send(NetCmd::SetAudioSource(Arc::new(tokio::sync::Mutex::new(audio_rx))));
+        net.send(NetCmd::SetAudioSource(Arc::new(tokio::sync::Mutex::new(
+            audio_rx,
+        ))));
 
         let has_token = !settings.token.trim().is_empty();
-        let screen = if has_token { Screen::Rooms } else { Screen::Login };
+        let screen = if has_token {
+            Screen::Rooms
+        } else {
+            Screen::Login
+        };
         if has_token {
             net.send(NetCmd::RestoreSession {
                 server: MAIN_SERVER_URL.to_string(),
@@ -292,13 +298,22 @@ impl JamApp {
                     }
                 }
             }
-            NetEvent::Chat { from_name, text, at, .. } => {
+            NetEvent::Chat {
+                from_name,
+                text,
+                at,
+                ..
+            } => {
                 self.chat.push((fmt_time(at), from_name, text));
                 if self.chat.len() > 500 {
                     self.chat.drain(..self.chat.len() - 500);
                 }
             }
-            NetEvent::RemoteAudio { user_id, seq, payload } => {
+            NetEvent::RemoteAudio {
+                user_id,
+                seq,
+                payload,
+            } => {
                 if let Some(e) = &self.engine {
                     e.submit_remote_frame(user_id, seq, payload);
                 }
@@ -367,8 +382,16 @@ impl JamApp {
             }
         }
         if let (Some(e), Some(tx)) = (&mut self.engine, &self.audio_tx) {
-            if let Err(err) = e.start_capture(self.settings.input_device.as_deref(), tx.clone()) {
-                self.status = format!("Захват звука: {err}");
+            match e.start_capture(self.settings.input_device.as_deref(), tx.clone()) {
+                Ok(()) => {
+                    if let Some(info) = e.capture_info() {
+                        self.status = format!(
+                            "Прямой захват: {} · {} Гц · {} кан.",
+                            info.device_name, info.sample_rate, info.channels
+                        );
+                    }
+                }
+                Err(err) => self.status = format!("Захват звука: {err}"),
             }
             if let Err(err) = e.start_playback(self.settings.output_device.as_deref()) {
                 self.status = format!("Вывод звука: {err}");
@@ -433,10 +456,8 @@ impl JamApp {
         let Some(cam) = &self.camera else { return };
         if let Ok(mut p) = cam.preview.lock() {
             if let Some(fr) = p.take() {
-                let img = egui::ColorImage::from_rgb(
-                    [fr.width as usize, fr.height as usize],
-                    &fr.rgb,
-                );
+                let img =
+                    egui::ColorImage::from_rgb([fr.width as usize, fr.height as usize], &fr.rgb);
                 match &mut self.own_tex {
                     Some(t) => t.set(img, egui::TextureOptions::LINEAR),
                     None => {
@@ -463,7 +484,8 @@ impl JamApp {
                     .to_rgba8();
                 let (w, h) = (img.width() as usize, img.height() as usize);
                 let color = egui::ColorImage::from_rgba_unmultiplied([w, h], &img.into_raw());
-                ui.ctx().load_texture(name, color, egui::TextureOptions::LINEAR)
+                ui.ctx()
+                    .load_texture(name, color, egui::TextureOptions::LINEAR)
             })
             .clone()
     }
@@ -673,228 +695,242 @@ impl JamApp {
                             // Внутри карточки — выравнивание влево (по умолчанию в
                             // egui дочерние виджеты центрируются, отсюда «прыгающие» лейблы).
                             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-
-                        // Сервер: основной (Москва) или свой адрес.
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("Сервер").color(theme::MUTED).size(12.0),
-                            );
-                            let selected = if self.server_custom {
-                                "Свой адрес"
-                            } else {
-                                "Москва (основной)"
-                            };
-                            egui::ComboBox::from_id_salt("server_select")
-                                .selected_text(
-                                    egui::RichText::new(selected)
-                                        .size(12.5)
-                                        .color(theme::TEXT),
-                                )
-                                .show_ui(ui, |ui| {
-                                    if ui
-                                        .selectable_label(
-                                            !self.server_custom,
-                                            "Москва (основной)",
+                                // Сервер: основной (Москва) или свой адрес.
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Сервер")
+                                            .color(theme::MUTED)
+                                            .size(12.0),
+                                    );
+                                    let selected = if self.server_custom {
+                                        "Свой адрес"
+                                    } else {
+                                        "Москва (основной)"
+                                    };
+                                    egui::ComboBox::from_id_salt("server_select")
+                                        .selected_text(
+                                            egui::RichText::new(selected)
+                                                .size(12.5)
+                                                .color(theme::TEXT),
                                         )
-                                        .clicked()
+                                        .show_ui(ui, |ui| {
+                                            if ui
+                                                .selectable_label(
+                                                    !self.server_custom,
+                                                    "Москва (основной)",
+                                                )
+                                                .clicked()
+                                            {
+                                                self.server_custom = false;
+                                                self.settings.server_url =
+                                                    MAIN_SERVER_URL.to_string();
+                                                self.settings.save();
+                                            }
+                                            if ui
+                                                .selectable_label(self.server_custom, "Свой адрес")
+                                                .clicked()
+                                            {
+                                                self.server_custom = true;
+                                            }
+                                        });
+                                });
+                                if self.server_custom {
+                                    ui.add_space(4.0);
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.settings.server_url,
+                                            )
+                                            .hint_text("http://адрес:порт")
+                                            .desired_width(f32::INFINITY)
+                                            .text_color(theme::TEXT),
+                                        )
+                                        .changed()
                                     {
-                                        self.server_custom = false;
-                                        self.settings.server_url =
-                                            MAIN_SERVER_URL.to_string();
                                         self.settings.save();
                                     }
-                                    if ui
-                                        .selectable_label(self.server_custom, "Свой адрес")
-                                        .clicked()
+                                }
+                                ui.add_space(12.0);
+
+                                // Вкладки-сегменты.
+                                ui.horizontal(|ui| {
+                                    let seg = |ui: &mut egui::Ui, text: &str, active: bool| {
+                                        let btn =
+                                            egui::Button::new(
+                                                egui::RichText::new(text).size(12.5).color(
+                                                    if active { theme::TEXT } else { theme::MUTED },
+                                                ),
+                                            )
+                                            .fill(if active {
+                                                theme::BTN_NEUTRAL
+                                            } else {
+                                                egui::Color32::TRANSPARENT
+                                            })
+                                            .stroke(egui::Stroke::new(
+                                                1.0,
+                                                if active {
+                                                    theme::BTN_NEUTRAL_BORDER
+                                                } else {
+                                                    egui::Color32::TRANSPARENT
+                                                },
+                                            ))
+                                            .corner_radius(egui::CornerRadius::same(7));
+                                        ui.add_sized([167.0, 28.0], btn)
+                                    };
+                                    if seg(ui, "Логин / пароль", !self.login_tab_token).clicked()
                                     {
-                                        self.server_custom = true;
+                                        self.login_tab_token = false;
+                                    }
+                                    if seg(ui, "Вход по токену", self.login_tab_token).clicked()
+                                    {
+                                        self.login_tab_token = true;
                                     }
                                 });
-                        });
-                        if self.server_custom {
-                            ui.add_space(4.0);
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut self.settings.server_url)
-                                        .hint_text("http://адрес:порт")
-                                        .desired_width(f32::INFINITY)
-                                        .text_color(theme::TEXT),
-                                )
-                                .changed()
-                            {
-                                self.settings.save();
-                            }
-                        }
-                        ui.add_space(12.0);
+                                ui.add_space(12.0);
 
-                        // Вкладки-сегменты.
-                        ui.horizontal(|ui| {
-                            let seg = |ui: &mut egui::Ui, text: &str, active: bool| {
-                                let btn = egui::Button::new(
-                                    egui::RichText::new(text)
-                                        .size(12.5)
-                                        .color(if active { theme::TEXT } else { theme::MUTED }),
-                                )
-                                .fill(if active {
-                                    theme::BTN_NEUTRAL
+                                if !self.login_tab_token {
+                                    // Поля.
+                                    ui.label(
+                                        egui::RichText::new("Логин").color(theme::MUTED).size(12.0),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.username)
+                                            .desired_width(f32::INFINITY)
+                                            .text_color(theme::TEXT)
+                                            .margin(egui::Margin::symmetric(10, 8)),
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        egui::RichText::new("Пароль")
+                                            .color(theme::MUTED)
+                                            .size(12.0),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.password)
+                                            .password(true)
+                                            .desired_width(f32::INFINITY)
+                                            .text_color(theme::TEXT)
+                                            .margin(egui::Margin::symmetric(10, 8)),
+                                    );
+                                    ui.add_space(14.0);
+
+                                    let primary = egui::Button::new(
+                                        egui::RichText::new("Войти")
+                                            .strong()
+                                            .color(egui::Color32::WHITE),
+                                    )
+                                    .fill(theme::ACCENT)
+                                    .corner_radius(egui::CornerRadius::same(8));
+                                    if ui.add_sized([CARD_W, 34.0], primary).clicked() {
+                                        self.settings.username = self.username.clone();
+                                        self.settings.save();
+                                        self.status = "Вход…".to_string();
+                                        self.net.send(NetCmd::Login {
+                                            server: self.server_url(),
+                                            username: self.username.clone(),
+                                            password: self.password.clone(),
+                                        });
+                                    }
+                                    ui.add_space(6.0);
+                                    let secondary = egui::Button::new(
+                                        egui::RichText::new("Регистрация").color(theme::TEXT),
+                                    )
+                                    .fill(theme::BTN_NEUTRAL)
+                                    .stroke(egui::Stroke::new(1.0, theme::BTN_NEUTRAL_BORDER))
+                                    .corner_radius(egui::CornerRadius::same(8));
+                                    if ui.add_sized([CARD_W, 34.0], secondary).clicked() {
+                                        self.settings.username = self.username.clone();
+                                        self.settings.save();
+                                        self.status = "Регистрация…".to_string();
+                                        self.net.send(NetCmd::Register {
+                                            server: self.server_url(),
+                                            username: self.username.clone(),
+                                            password: self.password.clone(),
+                                        });
+                                    }
                                 } else {
-                                    egui::Color32::TRANSPARENT
-                                })
-                                .stroke(egui::Stroke::new(
-                                    1.0,
-                                    if active {
-                                        theme::BTN_NEUTRAL_BORDER
-                                    } else {
-                                        egui::Color32::TRANSPARENT
-                                    },
-                                ))
-                                .corner_radius(egui::CornerRadius::same(7));
-                                ui.add_sized([167.0, 28.0], btn)
-                            };
-                            if seg(ui, "Логин / пароль", !self.login_tab_token).clicked() {
-                                self.login_tab_token = false;
-                            }
-                            if seg(ui, "Вход по токену", self.login_tab_token).clicked() {
-                                self.login_tab_token = true;
-                            }
-                        });
-                        ui.add_space(12.0);
-
-                        if !self.login_tab_token {
-                            // Поля.
-                            ui.label(egui::RichText::new("Логин").color(theme::MUTED).size(12.0));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.username)
-                                    .desired_width(f32::INFINITY)
-                                    .text_color(theme::TEXT)
-                                    .margin(egui::Margin::symmetric(10, 8)),
-                            );
-                            ui.add_space(8.0);
-                            ui.label(
-                                egui::RichText::new("Пароль").color(theme::MUTED).size(12.0),
-                            );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.password)
-                                    .password(true)
-                                    .desired_width(f32::INFINITY)
-                                    .text_color(theme::TEXT)
-                                    .margin(egui::Margin::symmetric(10, 8)),
-                            );
-                            ui.add_space(14.0);
-
-                            let primary = egui::Button::new(
-                                egui::RichText::new("Войти")
-                                    .strong()
-                                    .color(egui::Color32::WHITE),
-                            )
-                            .fill(theme::ACCENT)
-                            .corner_radius(egui::CornerRadius::same(8));
-                            if ui.add_sized([CARD_W, 34.0], primary).clicked() {
-                                self.settings.username = self.username.clone();
-                                self.settings.save();
-                                self.status = "Вход…".to_string();
-                                self.net.send(NetCmd::Login {
-                                    server: self.server_url(),
-                                    username: self.username.clone(),
-                                    password: self.password.clone(),
-                                });
-                            }
-                            ui.add_space(6.0);
-                            let secondary = egui::Button::new(
-                                egui::RichText::new("Регистрация").color(theme::TEXT),
-                            )
-                            .fill(theme::BTN_NEUTRAL)
-                            .stroke(egui::Stroke::new(1.0, theme::BTN_NEUTRAL_BORDER))
-                            .corner_radius(egui::CornerRadius::same(8));
-                            if ui.add_sized([CARD_W, 34.0], secondary).clicked() {
-                                self.settings.username = self.username.clone();
-                                self.settings.save();
-                                self.status = "Регистрация…".to_string();
-                                self.net.send(NetCmd::Register {
-                                    server: self.server_url(),
-                                    username: self.username.clone(),
-                                    password: self.password.clone(),
-                                });
-                            }
-                        } else {
-                            ui.label(
+                                    ui.label(
                                 egui::RichText::new(
                                     "Завершите вход в браузере, скопируйте токен и вставьте его:",
                                 )
                                 .color(theme::MUTED)
                                 .size(12.5),
                             );
-                            ui.add(
-                                egui::TextEdit::multiline(&mut self.token_input)
-                                    .desired_rows(3)
-                                    .desired_width(f32::INFINITY)
-                                    .text_color(theme::TEXT),
-                            );
-                            ui.add_space(8.0);
-                            let primary = egui::Button::new(
-                                egui::RichText::new("Войти по токену")
-                                    .strong()
-                                    .color(egui::Color32::WHITE),
-                            )
-                            .fill(theme::ACCENT)
-                            .corner_radius(egui::CornerRadius::same(8));
-                            if ui.add_sized([CARD_W, 34.0], primary).clicked() {
-                                let token = self.token_input.trim().to_string();
-                                if token.is_empty() {
-                                    self.status = "Вставьте токен".to_string();
-                                } else {
-                                    self.status = "Проверка токена…".to_string();
-                                    self.net.send(NetCmd::LoginWithToken {
-                                        server: self.server_url(),
-                                        token,
-                                    });
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut self.token_input)
+                                            .desired_rows(3)
+                                            .desired_width(f32::INFINITY)
+                                            .text_color(theme::TEXT),
+                                    );
+                                    ui.add_space(8.0);
+                                    let primary = egui::Button::new(
+                                        egui::RichText::new("Войти по токену")
+                                            .strong()
+                                            .color(egui::Color32::WHITE),
+                                    )
+                                    .fill(theme::ACCENT)
+                                    .corner_radius(egui::CornerRadius::same(8));
+                                    if ui.add_sized([CARD_W, 34.0], primary).clicked() {
+                                        let token = self.token_input.trim().to_string();
+                                        if token.is_empty() {
+                                            self.status = "Вставьте токен".to_string();
+                                        } else {
+                                            self.status = "Проверка токена…".to_string();
+                                            self.net.send(NetCmd::LoginWithToken {
+                                                server: self.server_url(),
+                                                token,
+                                            });
+                                        }
+                                    }
                                 }
-                            }
-                        }
 
-                        ui.add_space(16.0);
-                        Self::oauth_divider(ui, CARD_W);
-                        ui.add_space(10.0);
+                                ui.add_space(16.0);
+                                Self::oauth_divider(ui, CARD_W);
+                                ui.add_space(10.0);
 
-                        // OAuth-кнопки с иконками провайдеров (ручная отрисовка).
-                        for (id, label, icon, tex_name) in [
-                            ("google", "Google", GOOGLE_ICON, "ic_google"),
-                            ("yandex", "Яндекс", YANDEX_ICON, "ic_yandex"),
-                            ("vk", "ВКонтакте", VK_ICON, "ic_vk"),
-                        ] {
-                            if self.oauth_button(
-                                ui,
-                                tex_name,
-                                icon,
-                                label,
-                                egui::vec2(CARD_W, 36.0),
-                            ) {
-                                let url = format!(
-                                    "{}/auth/oauth/{id}/start",
-                                    self.server_url().trim_end_matches('/').to_string()
-                                );
-                                match open::that(&url) {
-                                    Ok(()) => {
-                                        self.login_tab_token = true;
-                                        self.status =
+                                // OAuth-кнопки с иконками провайдеров (ручная отрисовка).
+                                for (id, label, icon, tex_name) in [
+                                    ("google", "Google", GOOGLE_ICON, "ic_google"),
+                                    ("yandex", "Яндекс", YANDEX_ICON, "ic_yandex"),
+                                    ("vk", "ВКонтакте", VK_ICON, "ic_vk"),
+                                ] {
+                                    if self.oauth_button(
+                                        ui,
+                                        tex_name,
+                                        icon,
+                                        label,
+                                        egui::vec2(CARD_W, 36.0),
+                                    ) {
+                                        let url = format!(
+                                            "{}/auth/oauth/{id}/start",
+                                            self.server_url().trim_end_matches('/').to_string()
+                                        );
+                                        match open::that(&url) {
+                                            Ok(()) => {
+                                                self.login_tab_token = true;
+                                                self.status =
                                             "Завершите вход в браузере, затем вставьте токен"
                                                 .to_string();
+                                            }
+                                            Err(e) => {
+                                                self.status =
+                                                    format!("Не удалось открыть браузер: {e}");
+                                            }
+                                        }
                                     }
-                                    Err(e) => {
-                                        self.status =
-                                            format!("Не удалось открыть браузер: {e}");
-                                    }
+                                    ui.add_space(6.0);
                                 }
-                            }
-                            ui.add_space(6.0);
-                        }
                             });
                         });
-                    });
+                });
 
                 ui.add_space(10.0);
                 if !self.status.is_empty() {
-                    ui.label(egui::RichText::new(&self.status).color(theme::MUTED).size(12.5));
+                    ui.label(
+                        egui::RichText::new(&self.status)
+                            .color(theme::MUTED)
+                            .size(12.5),
+                    );
                 }
             });
         });
@@ -1083,6 +1119,7 @@ impl JamApp {
         // Левая панель: мои настройки + участники
         let mut input_device_changed = false;
         let mut output_device_changed = false;
+        let mut refresh_devices = false;
         egui::Panel::left("left_room")
             .default_size(300.0)
             .frame(
@@ -1099,7 +1136,7 @@ impl JamApp {
                     }
 
                     ui.horizontal(|ui| {
-                        Self::muted(ui, "Микрофон");
+                        Self::muted(ui, "Вход в эфир");
                         let btn = if self.muted {
                             Self::btn_danger("выключен")
                         } else {
@@ -1137,31 +1174,55 @@ impl JamApp {
 
                     ui.add_space(6.0);
                     if ui
-                        .checkbox(&mut self.monitor, "Локальный мониторинг (слышать себя)")
+                        .checkbox(&mut self.monitor, "Слышать свой вход (мониторинг)")
                         .changed()
                     {
                         if let Some(e) = &self.engine {
                             e.set_monitor_enabled(self.monitor);
                         }
                     }
+                    Self::muted(
+                        ui,
+                        "По умолчанию выключен, чтобы не было эха и самовозбуждения.",
+                    );
 
                     ui.add_space(8.0);
                     if Self::device_combo(
                         ui,
-                        "Входное устройство",
+                        "Вход звуковой карты (прямой захват)",
                         &self.input_devices,
                         &mut self.settings.input_device,
                     ) {
                         input_device_changed = true;
                     }
+                    Self::muted(
+                        ui,
+                        "Line In, драйверная пара или Stereo Mix — если Windows показывает их как входы.",
+                    );
+                    if let Some(info) = self.engine.as_ref().and_then(|e| e.capture_info()) {
+                        Self::muted(
+                            ui,
+                            &format!(
+                                "Открыт: {} · {} Гц · {} кан.",
+                                info.device_name, info.sample_rate, info.channels
+                            ),
+                        );
+                    }
                     if Self::device_combo(
                         ui,
-                        "Выходное устройство",
+                        "Устройство воспроизведения",
                         &self.output_devices,
                         &mut self.settings.output_device,
                     ) {
                         output_device_changed = true;
                     }
+                    if ui.button("Обновить список устройств").clicked() {
+                        refresh_devices = true;
+                    }
+                    Self::muted(
+                        ui,
+                        "WASAPI output loopback не поддерживается: выберите реальный вход, а не устройство вывода.",
+                    );
 
                     ui.add_space(14.0);
                     Self::heading(ui, "Участники");
@@ -1223,12 +1284,25 @@ impl JamApp {
                 });
             });
 
+        if refresh_devices {
+            if let Some(e) = &self.engine {
+                self.input_devices = e.input_devices();
+                self.output_devices = e.output_devices();
+            }
+        }
         if input_device_changed {
             self.settings.save();
             if let (Some(e), Some(tx)) = (&mut self.engine, &self.audio_tx) {
-                if let Err(err) = e.start_capture(self.settings.input_device.as_deref(), tx.clone())
-                {
-                    self.status = format!("Захват звука: {err}");
+                match e.start_capture(self.settings.input_device.as_deref(), tx.clone()) {
+                    Ok(()) => {
+                        if let Some(info) = e.capture_info() {
+                            self.status = format!(
+                                "Выбран вход: {} · {} Гц · {} кан.",
+                                info.device_name, info.sample_rate, info.channels
+                            );
+                        }
+                    }
+                    Err(err) => self.status = format!("Захват звука: {err}"),
                 }
             }
         }
@@ -1286,10 +1360,8 @@ impl JamApp {
                         ui.image((t.id(), egui::vec2(160.0, 120.0)));
                     }
                     None => {
-                        let (rect, _) = ui.allocate_exact_size(
-                            egui::vec2(160.0, 120.0),
-                            egui::Sense::hover(),
-                        );
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(160.0, 120.0), egui::Sense::hover());
                         ui.painter().rect(
                             rect,
                             egui::CornerRadius::same(8),
@@ -1318,7 +1390,10 @@ impl JamApp {
                     .get(&id)
                     .map(|p| p.display_name.clone())
                     .unwrap_or_else(|| "участник".to_string());
-                let tex = self.remote_tex.get(&id).map(|t| (t.id(), t.resolution_vec2()));
+                let tex = self
+                    .remote_tex
+                    .get(&id)
+                    .map(|t| (t.id(), t.resolution_vec2()));
                 ui.vertical(|ui| {
                     Self::muted(ui, name);
                     match tex {
@@ -1349,45 +1424,52 @@ impl JamApp {
         ui.add_space(4.0);
         let mut trigger: Option<usize> = None;
         let mut load: Option<usize> = None;
-        egui::Grid::new("sampler_grid").num_columns(4).show(ui, |ui| {
-            for i in 0..self.bus.sampler.pads.len() {
-                let pad = &mut self.bus.sampler.pads[i];
-                ui.vertical(|ui| {
-                    let loaded = pad.is_loaded();
-                    let label = if loaded {
-                        pad.label.clone()
-                    } else {
-                        format!("{} (пусто)", pad.label)
-                    };
-                    let btn = egui::Button::new(
-                        egui::RichText::new(label)
-                            .color(if loaded { theme::TEXT } else { theme::MUTED }),
-                    )
-                    .fill(theme::BTN_NEUTRAL)
-                    .stroke(egui::Stroke::new(
-                        1.0,
-                        if loaded { theme::ACCENT } else { theme::BTN_NEUTRAL_BORDER },
-                    ))
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .min_size(egui::vec2(140.0, 42.0));
-                    if ui.add(btn).clicked() {
-                        trigger = Some(i);
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.small_button("загрузить").clicked() {
-                            load = Some(i);
+        egui::Grid::new("sampler_grid")
+            .num_columns(4)
+            .show(ui, |ui| {
+                for i in 0..self.bus.sampler.pads.len() {
+                    let pad = &mut self.bus.sampler.pads[i];
+                    ui.vertical(|ui| {
+                        let loaded = pad.is_loaded();
+                        let label = if loaded {
+                            pad.label.clone()
+                        } else {
+                            format!("{} (пусто)", pad.label)
+                        };
+                        let btn = egui::Button::new(egui::RichText::new(label).color(if loaded {
+                            theme::TEXT
+                        } else {
+                            theme::MUTED
+                        }))
+                        .fill(theme::BTN_NEUTRAL)
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            if loaded {
+                                theme::ACCENT
+                            } else {
+                                theme::BTN_NEUTRAL_BORDER
+                            },
+                        ))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .min_size(egui::vec2(140.0, 42.0));
+                        if ui.add(btn).clicked() {
+                            trigger = Some(i);
                         }
-                        ui.add_sized(
-                            [64.0, 18.0],
-                            egui::Slider::new(&mut pad.volume, 0.0..=1.5).show_value(false),
-                        );
+                        ui.horizontal(|ui| {
+                            if ui.small_button("загрузить").clicked() {
+                                load = Some(i);
+                            }
+                            ui.add_sized(
+                                [64.0, 18.0],
+                                egui::Slider::new(&mut pad.volume, 0.0..=1.5).show_value(false),
+                            );
+                        });
                     });
-                });
-                if i % 4 == 3 {
-                    ui.end_row();
+                    if i % 4 == 3 {
+                        ui.end_row();
+                    }
                 }
-            }
-        });
+            });
         if let Some(i) = trigger {
             self.bus.sampler.trigger(i);
         }
@@ -1425,7 +1507,11 @@ impl JamApp {
                     }
                 }
             }
-            let play_label = if self.bus.looper.playing { "Пауза" } else { "Пуск" };
+            let play_label = if self.bus.looper.playing {
+                "Пауза"
+            } else {
+                "Пуск"
+            };
             if ui
                 .add_enabled(self.bus.looper.has_loop(), Self::btn_neutral(play_label))
                 .clicked()
@@ -1446,12 +1532,20 @@ impl JamApp {
         });
         ui.horizontal(|ui| {
             Self::muted(ui, "Источник записи:");
-            ui.selectable_value(&mut self.bus.looper.source, RecordSource::Input, "С входа (мик/лайн)");
-            ui.selectable_value(&mut self.bus.looper.source, RecordSource::Bus, "С шины (семплер/луп)");
+            ui.selectable_value(
+                &mut self.bus.looper.source,
+                RecordSource::Input,
+                "С выбранного входа (line-in / Stereo Mix)",
+            );
+            ui.selectable_value(
+                &mut self.bus.looper.source,
+                RecordSource::Bus,
+                "С шины (семплер/луп)",
+            );
         });
         Self::muted(
             ui,
-            "«С входа» пишет сигнал выбранного аудиоустройства (микрофон, линейный вход звуковой карты).",
+            "Запись с входа берёт только сигнал выбранного устройства, без дублирования семплера и лупа.",
         );
     }
 
@@ -1487,9 +1581,7 @@ impl JamApp {
                                 .size(12.5)
                                 .color(theme::MUTED),
                         );
-                        ui.label(
-                            egui::RichText::new(text).size(12.5).color(theme::TEXT),
-                        );
+                        ui.label(egui::RichText::new(text).size(12.5).color(theme::TEXT));
                     });
                 }
             });
@@ -1527,18 +1619,27 @@ impl JamApp {
         selected: &mut Option<String>,
     ) -> bool {
         let mut changed = false;
-        let current = selected.clone().unwrap_or_else(|| "По умолчанию".to_string());
+        let current = selected
+            .clone()
+            .unwrap_or_else(|| "По умолчанию".to_string());
         egui::ComboBox::from_label(label)
             .selected_text(current)
             .show_ui(ui, |ui| {
-                if ui.selectable_label(selected.is_none(), "По умолчанию").clicked() {
+                if ui
+                    .selectable_label(selected.is_none(), "По умолчанию")
+                    .clicked()
+                {
                     *selected = None;
                     changed = true;
                 }
                 for d in devices {
                     let name = d.name.clone();
                     let sel = selected.as_deref() == Some(name.as_str());
-                    let suffix = if d.is_default { " (по умолчанию)" } else { "" };
+                    let suffix = if d.is_default {
+                        " (по умолчанию)"
+                    } else {
+                        ""
+                    };
                     if ui
                         .selectable_label(sel, format!("{name}{suffix}"))
                         .clicked()

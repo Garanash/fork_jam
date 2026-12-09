@@ -24,7 +24,12 @@ pub struct Pad {
 
 impl Pad {
     fn new(n: usize) -> Self {
-        Self { label: format!("Пэд {n}"), pcm: Vec::new(), volume: 0.8, pos: None }
+        Self {
+            label: format!("Пэд {n}"),
+            pcm: Vec::new(),
+            volume: 0.8,
+            pos: None,
+        }
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -38,7 +43,9 @@ pub struct Sampler {
 
 impl Sampler {
     pub fn new() -> Self {
-        Self { pads: (1..=PAD_COUNT).map(Pad::new).collect() }
+        Self {
+            pads: (1..=PAD_COUNT).map(Pad::new).collect(),
+        }
     }
 
     pub fn trigger(&mut self, i: usize) {
@@ -64,7 +71,10 @@ impl Sampler {
             .and_then(|s| s.to_str())
             .unwrap_or("сэмпл")
             .to_string();
-        let pad = self.pads.get_mut(i).ok_or_else(|| anyhow!("нет такого пэда"))?;
+        let pad = self
+            .pads
+            .get_mut(i)
+            .ok_or_else(|| anyhow!("нет такого пэда"))?;
         pad.pcm = stereo;
         pad.label = name.clone();
         pad.pos = None;
@@ -83,7 +93,11 @@ impl Sampler {
                 *s += pad.pcm[pos] * vol;
                 pos += 1;
             }
-            pad.pos = if pos >= pad.pcm.len() { None } else { Some(pos) };
+            pad.pos = if pos >= pad.pcm.len() {
+                None
+            } else {
+                Some(pos)
+            };
         }
     }
 }
@@ -96,7 +110,10 @@ pub struct Bus {
 
 impl Bus {
     pub fn new() -> Self {
-        Self { sampler: Sampler::new(), looper: Looper::new() }
+        Self {
+            sampler: Sampler::new(),
+            looper: Looper::new(),
+        }
     }
 
     /// Отрендерить блок из `frames` кадров (frames*2 сэмплов f32 stereo).
@@ -104,10 +121,9 @@ impl Bus {
         let mut out = vec![0.0f32; frames * 2];
         self.sampler.render_into(&mut out);
         self.looper.render_into(&mut out);
-        // Лупер v1 записывает то, что идёт через шину push_local_pcm
-        // (семплер + играющий луп — т.е. «овердуб»).
-        // TODO: опция «записывать с входа» — jam-audio не отдаёт входной PCM
-        // наружу, потребуется расширение его API (tap входного сигнала).
+        // В режиме «С шины» лупер записывает семплер + играющий луп
+        // («овердуб»). В режиме «С входа» этот вызов ничего не пишет:
+        // входной PCM поступает отдельно через tap jam-audio до подмеса шины.
         self.looper.capture(&out);
         for s in &mut out {
             *s = s.clamp(-1.0, 1.0);
@@ -174,14 +190,12 @@ pub fn resample_linear(mono: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
 
 /// WAV через hound (PCM int/float, любое число каналов).
 fn decode_wav(path: &Path) -> anyhow::Result<(Vec<f32>, u32)> {
-    let mut reader =
-        hound::WavReader::open(path).with_context(|| format!("не открыть WAV {}", path.display()))?;
+    let mut reader = hound::WavReader::open(path)
+        .with_context(|| format!("не открыть WAV {}", path.display()))?;
     let spec = reader.spec();
     let channels = spec.channels.max(1) as usize;
     let samples: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => {
-            reader.samples::<f32>().map_while(Result::ok).collect()
-        }
+        hound::SampleFormat::Float => reader.samples::<f32>().map_while(Result::ok).collect(),
         hound::SampleFormat::Int => {
             let shift = spec.bits_per_sample.saturating_sub(1).min(31);
             let scale = (1i64 << shift) as f32;
@@ -204,8 +218,8 @@ fn decode_compressed(path: &Path) -> anyhow::Result<(Vec<f32>, u32)> {
     use symphonia::core::io::MediaSourceStream;
     use symphonia::core::meta::MetadataOptions;
 
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("не открыть {}", path.display()))?;
+    let file =
+        std::fs::File::open(path).with_context(|| format!("не открыть {}", path.display()))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {

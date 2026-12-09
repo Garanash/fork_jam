@@ -20,7 +20,10 @@ use tokio::sync::mpsc::UnboundedSender;
 use jam_core::{FRAME_SIZE, SAMPLE_RATE};
 
 use crate::resample::RateConverter;
-use crate::{AudioError, SendSyncStream, Shared, FRAME_SAMPLES, LOCAL_RING, MONITOR_RING};
+use crate::{
+    normalize_input_gain, AudioError, CaptureInfo, SendSyncStream, Shared, FRAME_SAMPLES,
+    LOCAL_RING, MONITOR_RING,
+};
 
 /// Ёмкость кольца захвата: с запасом на до 8 каналов ≈ 1 с.
 const CAPTURE_RING: usize = SAMPLE_RATE as usize * 8;
@@ -31,6 +34,7 @@ pub struct CaptureHandle {
     pub stop: Arc<AtomicBool>,
     pub stream: SendSyncStream,
     pub worker: JoinHandle<()>,
+    pub info: CaptureInfo,
 }
 
 /// Запустить захват с указанного (или дефолтного) устройства.
@@ -44,17 +48,13 @@ pub fn start(
     let dname = device.name().unwrap_or_else(|_| "<unknown>".into());
 
     let default_sc = device.default_input_config()?;
-    let chosen = choose_supported_config(&device)
-        .unwrap_or_else(|| (default_sc.config(), default_sc.sample_format()));
+    let preferred = choose_supported_configs(&device, default_sc.sample_format());
 
-    // Кандидаты: желаемый конфиг с маленьким буфером → желаемый с дефолтным
-    // буфером → дефолтный конфиг устройства (с ресемплингом).
-    let mut candidates: Vec<(StreamConfig, SampleFormat)> = Vec::with_capacity(3);
-    let mut fixed = chosen.0.clone();
-    fixed.buffer_size = BufferSize::Fixed(DESIRED_BUFFER);
-    candidates.push((fixed, chosen.1));
-    candidates.push(chosen);
-    candidates.push((default_sc.config(), default_sc.sample_format()));
+    // Сначала 48 кГц (предпочтительно stereo) с малым и драйверным буфером,
+    // затем фактический default config устройства. Не требуем от звуковой карты
+    // stereo/48 кГц: каналы и частота нормализуются после RT-колбэка.
+    let candidates =
+        config_candidates(preferred, (default_sc.config(), default_sc.sample_format()));
 
     let mut last_err: Option<AudioError> = None;
     let mut built: Option<((cpal::Stream, HeapConsumer<f32>), StreamConfig)> = None;
@@ -116,15 +116,29 @@ pub fn start(
         buffer = ?cfg.buffer_size,
         "capture started"
     );
+    let info = CaptureInfo {
+        device_name: dname,
+        sample_rate: cfg.sample_rate.0,
+        channels: cfg.channels,
+        buffer_frames: match cfg.buffer_size {
+            BufferSize::Fixed(frames) => Some(frames),
+            BufferSize::Default => None,
+        },
+    };
     Ok(CaptureHandle {
         stop,
         stream: SendSyncStream(stream),
         worker,
+        info,
     })
 }
 
+fn normalize_device_name(name: Option<&str>) -> Option<&str> {
+    name.filter(|name| !name.trim().is_empty())
+}
+
 fn find_input_device(host: &cpal::Host, name: Option<&str>) -> Result<cpal::Device, AudioError> {
-    match name {
+    match normalize_device_name(name) {
         Some(want) => host
             .input_devices()?
             .find(|d| d.name().map(|n| n == want).unwrap_or(false))
@@ -135,19 +149,81 @@ fn find_input_device(host: &cpal::Host, name: Option<&str>) -> Result<cpal::Devi
     }
 }
 
-/// Ищем конфигурацию 2ch @ 48 кГц среди поддерживаемых; если нет — None
-/// (тогда берём дефолтную и ресемплим/мапим сами).
-fn choose_supported_config(device: &cpal::Device) -> Option<(StreamConfig, SampleFormat)> {
-    let mut ranges: Vec<_> = device.supported_input_configs().ok()?.collect();
-    // Сначала ровно 2 канала, затем остальные по возрастанию числа каналов.
-    ranges.sort_by_key(|r| (r.channels() != 2, r.channels()));
+/// Все пригодные конфигурации 48 кГц, а не только первая в списке драйвера.
+/// Это важно для устройств, у которых разные SampleFormat объявлены отдельными
+/// диапазонами: неподдерживаемый нами формат не должен блокировать остальные.
+fn choose_supported_configs(
+    device: &cpal::Device,
+    default_format: SampleFormat,
+) -> Vec<(StreamConfig, SampleFormat)> {
+    let mut ranges: Vec<_> = match device.supported_input_configs() {
+        Ok(ranges) => ranges
+            .filter(|r| is_supported_sample_format(r.sample_format()))
+            .collect(),
+        Err(_) => return Vec::new(),
+    };
+    // Сначала stereo, затем формат default config, затем по числу каналов.
+    ranges.sort_by_key(|r| {
+        (
+            r.channels() != 2,
+            r.sample_format() != default_format,
+            r.channels(),
+        )
+    });
     ranges
         .iter()
-        .find(|r| r.min_sample_rate().0 <= SAMPLE_RATE && SAMPLE_RATE <= r.max_sample_rate().0)
+        .filter(|r| r.min_sample_rate().0 <= SAMPLE_RATE && SAMPLE_RATE <= r.max_sample_rate().0)
         .map(|r| {
             let sc = r.with_sample_rate(SampleRate(SAMPLE_RATE));
             (sc.config(), sc.sample_format())
         })
+        .collect()
+}
+
+fn is_supported_sample_format(format: SampleFormat) -> bool {
+    matches!(
+        format,
+        SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16
+    )
+}
+
+fn config_candidates(
+    preferred: Vec<(StreamConfig, SampleFormat)>,
+    default: (StreamConfig, SampleFormat),
+) -> Vec<(StreamConfig, SampleFormat)> {
+    let mut candidates = Vec::with_capacity(preferred.len() * 2 + 2);
+    for (cfg, format) in preferred {
+        push_config_candidate(&mut candidates, cfg, format);
+    }
+    push_config_candidate(&mut candidates, default.0, default.1);
+    candidates
+}
+
+fn push_config_candidate(
+    candidates: &mut Vec<(StreamConfig, SampleFormat)>,
+    cfg: StreamConfig,
+    format: SampleFormat,
+) {
+    let mut fixed = cfg.clone();
+    fixed.buffer_size = BufferSize::Fixed(DESIRED_BUFFER);
+    push_unique_config(candidates, fixed, format);
+
+    let mut driver_buffer = cfg;
+    driver_buffer.buffer_size = BufferSize::Default;
+    push_unique_config(candidates, driver_buffer, format);
+}
+
+fn push_unique_config(
+    candidates: &mut Vec<(StreamConfig, SampleFormat)>,
+    cfg: StreamConfig,
+    format: SampleFormat,
+) {
+    if !candidates
+        .iter()
+        .any(|(existing, existing_format)| *existing == cfg && *existing_format == format)
+    {
+        candidates.push((cfg, format));
+    }
 }
 
 fn try_build(
@@ -245,23 +321,8 @@ fn worker_loop(
         let n = avail.min(raw.len() / dev_channels * dev_channels);
         cons.pop_slice(&mut raw[..n]);
 
-        // Маппинг каналов в стерео.
-        stereo.clear();
-        match dev_channels {
-            1 => {
-                for &x in &raw[..n] {
-                    stereo.push(x);
-                    stereo.push(x);
-                }
-            }
-            2 => stereo.extend_from_slice(&raw[..n]),
-            ch => {
-                for fr in raw[..n].chunks_exact(ch) {
-                    stereo.push(fr[0]);
-                    stereo.push(fr[1]);
-                }
-            }
-        }
+        // Маппинг каналов в стерео без выделений в steady-state.
+        map_channels_to_stereo(&raw[..n], dev_channels, &mut stereo);
         conv.push(&stereo);
 
         // Нарезка на кадры FRAME_SIZE и кодирование.
@@ -281,6 +342,37 @@ fn worker_loop(
     tracing::debug!("capture worker exit");
 }
 
+/// Нормализация межканального PCM устройства в interleaved stereo.
+/// Mono дублируется, stereo сохраняется, у multichannel берутся первые L/R.
+/// Неполный кадр в конце игнорируется, а не смешивается со следующим каналом.
+fn map_channels_to_stereo(input: &[f32], channels: usize, output: &mut Vec<f32>) {
+    output.clear();
+    match channels {
+        0 => {}
+        1 => {
+            output.reserve(input.len() * 2);
+            for &sample in input {
+                output.push(sample);
+                output.push(sample);
+            }
+        }
+        2 => output.extend_from_slice(input),
+        channels => {
+            output.reserve(input.len() / channels * 2);
+            for frame in input.chunks_exact(channels) {
+                output.push(frame[0]);
+                output.push(frame[1]);
+            }
+        }
+    }
+}
+
+fn mix_local_bus(frame: &mut [f32], local: &[f32]) {
+    for (destination, source) in frame.iter_mut().zip(local) {
+        *destination += source;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_and_send(
     enc: &mut opus::Encoder,
@@ -294,10 +386,10 @@ fn encode_and_send(
 ) {
     // Gain и mute микрофона.
     let muted = shared.muted.load(Ordering::Relaxed);
-    let gain = f32::from_bits(shared.input_gain.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+    let gain = normalize_input_gain(f32::from_bits(shared.input_gain.load(Ordering::Relaxed)));
     if muted {
         frame.fill(0.0);
-    } else if gain < 1.0 {
+    } else if gain != 1.0 {
         for s in frame.iter_mut() {
             *s *= gain;
         }
@@ -324,9 +416,7 @@ fn encode_and_send(
     let m = local_cons.len().min(FRAME_SAMPLES);
     if m > 0 {
         local_cons.pop_slice(&mut local[..m]);
-        for (i, &s) in local[..m].iter().enumerate() {
-            frame[i] += s;
-        }
+        mix_local_bus(frame, &local[..m]);
     }
 
     match enc.encode_float(frame, packet) {
@@ -335,5 +425,99 @@ fn encode_and_send(
             let _ = tx.send(Bytes::copy_from_slice(&packet[..len]));
         }
         Err(e) => tracing::warn!("opus encode: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(channels: u16, sample_rate: u32) -> StreamConfig {
+        StreamConfig {
+            channels,
+            sample_rate: SampleRate(sample_rate),
+            buffer_size: BufferSize::Default,
+        }
+    }
+
+    #[test]
+    fn explicit_non_default_name_is_not_replaced() {
+        assert_eq!(
+            normalize_device_name(Some("Line In (USB Audio)")),
+            Some("Line In (USB Audio)")
+        );
+        assert_eq!(normalize_device_name(None), None);
+        assert_eq!(normalize_device_name(Some("  ")), None);
+    }
+
+    #[test]
+    fn config_plan_tries_low_latency_then_driver_defaults() {
+        let preferred = config(2, 48_000);
+        let default = config(1, 44_100);
+        let candidates = config_candidates(
+            vec![(preferred.clone(), SampleFormat::F32)],
+            (default.clone(), SampleFormat::I16),
+        );
+
+        assert_eq!(candidates.len(), 4);
+        assert_eq!(candidates[0].0.channels, 2);
+        assert_eq!(candidates[0].0.sample_rate.0, 48_000);
+        assert_eq!(candidates[0].0.buffer_size, BufferSize::Fixed(480));
+        assert_eq!(candidates[1].0.buffer_size, BufferSize::Default);
+        assert_eq!(candidates[2].0.channels, default.channels);
+        assert_eq!(candidates[2].0.sample_rate, default.sample_rate);
+        assert_eq!(candidates[2].0.buffer_size, BufferSize::Fixed(480));
+        assert_eq!(candidates[3].0, default);
+        assert_eq!(candidates[3].1, SampleFormat::I16);
+    }
+
+    #[test]
+    fn config_plan_preserves_default_when_no_preferred_config() {
+        let default = config(6, 96_000);
+        let candidates = config_candidates(Vec::new(), (default.clone(), SampleFormat::U16));
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].0.channels, 6);
+        assert_eq!(candidates[0].0.sample_rate.0, 96_000);
+        assert_eq!(candidates[1].0, default);
+    }
+
+    #[test]
+    fn config_plan_removes_duplicate_attempts() {
+        let same = config(2, 48_000);
+        let candidates = config_candidates(
+            vec![(same.clone(), SampleFormat::F32)],
+            (same, SampleFormat::F32),
+        );
+        assert_eq!(candidates.len(), 2);
+    }
+
+    #[test]
+    fn mono_is_duplicated_to_stereo() {
+        let mut output = Vec::new();
+        map_channels_to_stereo(&[0.25, -0.5], 1, &mut output);
+        assert_eq!(output, vec![0.25, 0.25, -0.5, -0.5]);
+    }
+
+    #[test]
+    fn stereo_is_preserved_without_duplication() {
+        let input = [0.1, -0.1, 0.2, -0.2];
+        let mut output = Vec::new();
+        map_channels_to_stereo(&input, 2, &mut output);
+        assert_eq!(output, input);
+    }
+
+    #[test]
+    fn multichannel_uses_first_left_right_and_ignores_partial_frame() {
+        let input = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
+        let mut output = Vec::new();
+        map_channels_to_stereo(&input, 4, &mut output);
+        assert_eq!(output, vec![1.0, 2.0, 5.0, 6.0]);
+    }
+
+    #[test]
+    fn local_bus_is_added_exactly_once() {
+        let mut frame = [0.25, -0.25, 0.5, -0.5];
+        mix_local_bus(&mut frame, &[0.1, 0.1, -0.2, -0.2]);
+        assert_eq!(frame, [0.35, -0.15, 0.3, -0.7]);
     }
 }

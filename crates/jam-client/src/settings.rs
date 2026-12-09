@@ -70,3 +70,26 @@ impl Settings {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_input_device_survives_settings_round_trip() {
+        let mut settings = Settings::default();
+        settings.input_device = Some("Line In (USB Sound Card)".to_string());
+        let encoded = toml::to_string(&settings).expect("настройки сериализуются");
+        let decoded: Settings = toml::from_str(&encoded).expect("настройки разбираются");
+        assert_eq!(
+            decoded.input_device.as_deref(),
+            Some("Line In (USB Sound Card)")
+        );
+    }
+
+    #[test]
+    fn missing_input_device_means_windows_default() {
+        let settings: Settings = toml::from_str("").expect("пустые настройки используют default");
+        assert_eq!(settings.input_device, None);
+    }
+}

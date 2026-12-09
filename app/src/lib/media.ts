@@ -9,10 +9,31 @@ export interface LoopState {
   source: 'input' | 'bus'
 }
 
+export type AudioInputMode = 'voice' | 'music'
+
 export interface AudioNetworkStats {
   sent: number
   received: number
   decodedScheduled: number
+  captureDropped: number
+  decodeDropped: number
+  pendingDropped: number
+  playbackResets: number
+  socketDropped: number
+  jitterBufferMs: number
+  outputLatencyMs: number
+}
+
+export interface VideoNetworkStats {
+  sent: number
+  received: number
+  skipped: number
+  encodeFailures: number
+  lastBytes: number
+  maxBytes: number
+  width: number
+  height: number
+  quality: number
 }
 
 export interface StudioMediaCallbacks {
@@ -26,6 +47,7 @@ export interface StudioMediaCallbacks {
   ): void
   onAudioLevel(level: number): void
   onAudioStats(stats: AudioNetworkStats): void
+  onVideoStats(stats: VideoNetworkStats): void
   onLoopState(state: LoopState): void
 }
 
@@ -45,6 +67,7 @@ interface RemotePeer {
   decoder: AudioDecoder | null
   gain: GainNode | null
   nextPlayTime: number
+  scheduledSources: Map<AudioBufferSourceNode, number>
   videoUrl: string | null
 }
 
@@ -76,6 +99,26 @@ const FRAMES_PER_CHUNK = 240
 const CHUNK_DURATION = 5000
 const MAX_OPUS_PACKET_DURATION = 120000
 const AUDIO_STATS_INTERVAL = 750
+const MAX_PENDING_AUDIO_PACKETS = 12 // 60 ms at 5 ms per packet, matching the jitter target.
+const PLAYBACK_DELAY = 0.06
+const MIN_PLAYBACK_AHEAD = 0.015
+const MAX_PLAYBACK_AHEAD = 0.18
+const MAX_SOCKET_BUFFERED_BYTES = 8192
+const VIDEO_PROFILES = [
+  { width: 320, height: 240, quality: 0.65 },
+  { width: 320, height: 240, quality: 0.45 },
+  { width: 320, height: 240, quality: 0.3 },
+  { width: 240, height: 180, quality: 0.5 },
+  { width: 240, height: 180, quality: 0.35 },
+  { width: 160, height: 120, quality: 0.45 },
+  { width: 160, height: 120, quality: 0.3 },
+  { width: 112, height: 84, quality: 0.4 },
+  { width: 80, height: 60, quality: 0.35 },
+  { width: 64, height: 48, quality: 0.3 },
+  { width: 48, height: 36, quality: 0.25 },
+  { width: 32, height: 24, quality: 0.2 },
+  { width: 24, height: 18, quality: 0.15 },
+] as const
 const PAD_COUNT = 8
 const MAX_LOOP_SECONDS = 120
 
@@ -136,7 +179,29 @@ export class StudioMedia {
   private roomUuid: Uint8Array | null = null
   private userUuid: Uint8Array | null = null
   private sequence = 0
-  private readonly audioStats: AudioNetworkStats = { sent: 0, received: 0, decodedScheduled: 0 }
+  private readonly audioStats: AudioNetworkStats = {
+    sent: 0,
+    received: 0,
+    decodedScheduled: 0,
+    captureDropped: 0,
+    decodeDropped: 0,
+    pendingDropped: 0,
+    playbackResets: 0,
+    socketDropped: 0,
+    jitterBufferMs: 0,
+    outputLatencyMs: 0,
+  }
+  private readonly videoStats: VideoNetworkStats = {
+    sent: 0,
+    received: 0,
+    skipped: 0,
+    encodeFailures: 0,
+    lastBytes: 0,
+    maxBytes: 0,
+    width: 0,
+    height: 0,
+    quality: 0,
+  }
   private audioStatsTimer: ReturnType<typeof setTimeout> | null = null
   private lastAudioStatsEmit = 0
 
@@ -165,6 +230,9 @@ export class StudioMedia {
   private microphoneSource: MediaStreamAudioSourceNode | null = null
   private microphoneMuted = false
   private microphoneVolume = 1
+  private microphoneDeviceId = ''
+  private microphoneMode: AudioInputMode = 'voice'
+  private microphoneOperation = 0
 
   private cameraStream: MediaStream | null = null
   private cameraVideo: HTMLVideoElement | null = null
@@ -172,6 +240,7 @@ export class StudioMedia {
   private cameraTimer: ReturnType<typeof setInterval> | null = null
   private cameraBusy = false
   private cameraGeneration = 0
+  private cameraProfileIndex = 0
 
   private readonly padBuffers: Array<AudioBuffer | null> = Array(PAD_COUNT).fill(null)
   private readonly padSources: Array<AudioBufferSourceNode | null> = Array(PAD_COUNT).fill(null)
@@ -219,6 +288,7 @@ export class StudioMedia {
     this.userUuid = userUuid
     this.sequence = 0
     this.resetAudioStats()
+    this.resetVideoStats()
 
     const socket = new WebSocket(mediaSocketUrl(uuidToString(roomUuid), token))
     socket.binaryType = 'arraybuffer'
@@ -290,7 +360,7 @@ export class StudioMedia {
 
     let context: AudioContext
     try {
-      context = new AudioContext({ sampleRate: SAMPLE_RATE })
+      context = new AudioContext({ sampleRate: SAMPLE_RATE, latencyHint: 'interactive' })
     } catch (error) {
       const message = `Не удалось создать AudioContext: ${errorMessage(error)}`
       this.callbacks.onNetworkState('error', message)
@@ -298,6 +368,7 @@ export class StudioMedia {
       throw new Error(message)
     }
     this.audioContext = context
+    this.audioStats.outputLatencyMs = Math.round((context.outputLatency || context.baseLatency || 0) * 1000)
 
     this.mixedDestination = context.createMediaStreamDestination()
     this.inputDestination = context.createMediaStreamDestination()
@@ -434,6 +505,7 @@ export class StudioMedia {
     const encoder = this.encoder
     if (!encoder || encoder.state !== 'configured') return
     if (encoder.encodeQueueSize > 32) {
+      this.recordAudioStat('captureDropped')
       this.reportError('AudioEncoder перегружен, аудиофрагмент пропущен', 'encoder-overload')
       return
     }
@@ -481,32 +553,63 @@ export class StudioMedia {
     this.sendJam(JAM_AUDIO, payload)
   }
 
+  async listAudioInputs(): Promise<MediaDeviceInfo[]> {
+    if (!navigator.mediaDevices?.enumerateDevices) {
+      throw new Error('Перечисление аудиоустройств не поддерживается браузером')
+    }
+    const devices = await navigator.mediaDevices.enumerateDevices()
+    return devices.filter((device) => device.kind === 'audioinput')
+  }
+
+  async setAudioInput(deviceId: string, mode: AudioInputMode): Promise<void> {
+    this.microphoneDeviceId = deviceId
+    this.microphoneMode = mode
+    if (this.microphoneStream) await this.startMicrophone(true)
+  }
+
   async setMicrophoneEnabled(enabled: boolean): Promise<void> {
-    await this.ensureAudio()
-    if (enabled) {
-      if (this.microphoneStream) return
-      let stream: MediaStream
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-          video: false,
-        })
-      } catch (error) {
-        const message = `Не удалось включить микрофон: ${errorMessage(error)}`
-        this.reportError(message, 'microphone')
-        throw new Error(message)
-      }
-      if (this.closed || !this.audioContext || !this.micGain) {
-        stream.getTracks().forEach((track) => track.stop())
-        return
-      }
-      this.microphoneStream = stream
-      this.microphoneSource = this.audioContext.createMediaStreamSource(stream)
-      this.microphoneSource.connect(this.micGain)
-      this.updateLocalStream()
+    if (!enabled) {
+      this.microphoneOperation += 1
+      this.stopMicrophone()
       return
     }
+    await this.startMicrophone(false)
+  }
 
+  private async startMicrophone(restart: boolean): Promise<void> {
+    await this.ensureAudio()
+    if (this.microphoneStream && !restart) return
+
+    const operation = ++this.microphoneOperation
+    this.stopMicrophone()
+    const audio: MediaTrackConstraints = {
+      echoCancellation: this.microphoneMode === 'voice',
+      noiseSuppression: this.microphoneMode === 'voice',
+      autoGainControl: false,
+      channelCount: { ideal: this.microphoneMode === 'music' ? 2 : 1 },
+    }
+    if (this.microphoneDeviceId) audio.deviceId = { exact: this.microphoneDeviceId }
+
+    let stream: MediaStream
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio, video: false })
+    } catch (error) {
+      if (operation !== this.microphoneOperation || this.closed) return
+      const message = `Не удалось включить аудиовход: ${errorMessage(error)}`
+      this.reportError(message, 'microphone')
+      throw new Error(message)
+    }
+    if (this.closed || operation !== this.microphoneOperation || !this.audioContext || !this.micGain) {
+      stream.getTracks().forEach((track) => track.stop())
+      return
+    }
+    this.microphoneStream = stream
+    this.microphoneSource = this.audioContext.createMediaStreamSource(stream)
+    this.microphoneSource.connect(this.micGain)
+    this.updateLocalStream()
+  }
+
+  private stopMicrophone(): void {
     this.microphoneSource?.disconnect()
     this.microphoneSource = null
     this.microphoneStream?.getTracks().forEach((track) => track.stop())
@@ -546,6 +649,7 @@ export class StudioMedia {
       this.cameraVideo = null
       this.cameraCanvas = null
       this.cameraBusy = false
+      this.cameraProfileIndex = 0
       this.updateLocalStream()
       return
     }
@@ -602,6 +706,7 @@ export class StudioMedia {
       stream.getTracks().forEach((track) => track.stop())
       return
     }
+    this.cameraProfileIndex = 0
     this.updateLocalStream()
     void this.captureCameraFrame(generation)
     this.cameraTimer = setInterval(() => void this.captureCameraFrame(generation), 100)
@@ -616,28 +721,39 @@ export class StudioMedia {
     if (!context) return
     this.cameraBusy = true
     try {
-      let blob: Blob | null = null
-      const qualities = [0.72, 0.55, 0.4, 0.28, 0.18, 0.12]
-      for (const size of [{ width: 320, height: 240 }, { width: 160, height: 120 }]) {
-        if (canvas.width !== size.width || canvas.height !== size.height) {
-          canvas.width = size.width
-          canvas.height = size.height
+      let encoded = false
+      for (let index = this.cameraProfileIndex; index < VIDEO_PROFILES.length; index += 1) {
+        const profile = VIDEO_PROFILES[index]
+        if (canvas.width !== profile.width || canvas.height !== profile.height) {
+          canvas.width = profile.width
+          canvas.height = profile.height
         }
-        context.drawImage(video, 0, 0, size.width, size.height)
-        for (const quality of qualities) {
-          blob = await canvasJpeg(canvas, quality)
-          if (blob && blob.size <= MAX_VIDEO_PAYLOAD) break
-        }
-        if (blob && blob.size <= MAX_VIDEO_PAYLOAD) break
+        context.drawImage(video, 0, 0, profile.width, profile.height)
+        const blob = await canvasJpeg(canvas, profile.quality)
+        if (!blob || blob.size > MAX_VIDEO_PAYLOAD) continue
+        if (this.closed || generation !== this.cameraGeneration) return
+
+        const payload = new Uint8Array(await blob.arrayBuffer())
+        if (payload.byteLength === 0 || payload.byteLength > MAX_VIDEO_PAYLOAD) continue
+        this.cameraProfileIndex = index
+        this.videoStats.lastBytes = payload.byteLength
+        this.videoStats.maxBytes = Math.max(this.videoStats.maxBytes, payload.byteLength)
+        this.videoStats.width = profile.width
+        this.videoStats.height = profile.height
+        this.videoStats.quality = profile.quality
+        this.sendJam(JAM_VIDEO, payload)
+        encoded = true
+        break
       }
-      if (!blob || blob.size > MAX_VIDEO_PAYLOAD) {
-        this.reportError('JPEG кадр не удалось уменьшить до 1300 байт', 'video-size')
-        return
+      if (!encoded && !this.closed && generation === this.cameraGeneration) {
+        // A 24×18 low-quality JPEG normally fits even for noise. If an unusual
+        // encoder still cannot fit, drop quietly and expose the rare failure.
+        this.recordVideoStat('skipped')
+        this.recordVideoStat('encodeFailures')
       }
-      if (this.closed || generation !== this.cameraGeneration) return
-      const payload = new Uint8Array(await blob.arrayBuffer())
-      if (payload.byteLength <= MAX_VIDEO_PAYLOAD) this.sendJam(JAM_VIDEO, payload)
     } catch (error) {
+      this.recordVideoStat('skipped')
+      this.recordVideoStat('encodeFailures')
       this.reportError(`Ошибка кодирования видеокадра: ${errorMessage(error)}`, 'video-frame')
     } finally {
       this.cameraBusy = false
@@ -939,7 +1055,10 @@ export class StudioMedia {
       if (packet.payload.byteLength === 0 || packet.payload.byteLength > MAX_AUDIO_PAYLOAD) return
       this.recordAudioStat('received')
       if (!this.audioContext) {
-        if (this.pendingAudio.length >= 50) this.pendingAudio.shift()
+        if (this.pendingAudio.length >= MAX_PENDING_AUDIO_PACKETS) {
+          this.pendingAudio.shift()
+          this.recordAudioStat('pendingDropped')
+        }
         this.pendingAudio.push({
           userId: packet.userId,
           payload: packet.payload.slice(),
@@ -994,6 +1113,7 @@ export class StudioMedia {
     const decoder = peer.decoder
     if (decoder.state !== 'configured') return
     if (decoder.decodeQueueSize > 24) {
+      this.recordAudioStat('decodeDropped')
       this.reportError(`Аудиодекодер ${userId} перегружен`, `decoder-queue-${userId}`)
       return
     }
@@ -1018,14 +1138,35 @@ export class StudioMedia {
         copyAudioChannel(data, channel, buffer.getChannelData(channel))
       }
       const now = context.currentTime
-      if (peer.nextPlayTime < now + 0.015 || peer.nextPlayTime > now + 0.4) {
-        peer.nextPlayTime = now + 0.06
+      const hadSchedule = peer.nextPlayTime > 0
+      if (peer.nextPlayTime < now + MIN_PLAYBACK_AHEAD || peer.nextPlayTime > now + MAX_PLAYBACK_AHEAD) {
+        // Never schedule a new timeline on top of old future buffers: that used
+        // to produce audible doubling after a late decoder/network burst.
+        for (const [source, startTime] of peer.scheduledSources) {
+          if (startTime <= now) continue
+          source.onended = null
+          try {
+            source.stop()
+          } catch {
+            // Already stopped.
+          }
+          source.disconnect()
+          peer.scheduledSources.delete(source)
+        }
+        peer.nextPlayTime = now + PLAYBACK_DELAY
+        if (hadSchedule) this.recordAudioStat('playbackResets')
       }
       const source = context.createBufferSource()
       source.buffer = buffer
       source.connect(peer.gain)
-      source.onended = () => source.disconnect()
+      source.onended = () => {
+        peer.scheduledSources.delete(source)
+        source.disconnect()
+      }
       source.start(peer.nextPlayTime)
+      peer.scheduledSources.set(source, peer.nextPlayTime)
+      this.audioStats.jitterBufferMs = Math.round(Math.max(0, peer.nextPlayTime - now) * 1000)
+      this.audioStats.outputLatencyMs = Math.round((context.outputLatency || context.baseLatency || 0) * 1000)
       peer.nextPlayTime += buffer.duration
       this.recordAudioStat('decodedScheduled')
       if (context.state === 'suspended') {
@@ -1046,6 +1187,7 @@ export class StudioMedia {
       const url = URL.createObjectURL(blob)
       if (peer.videoUrl) URL.revokeObjectURL(peer.videoUrl)
       peer.videoUrl = url
+      this.recordVideoStat('received')
       this.callbacks.onRemoteFrame(userId, url)
     } catch (error) {
       this.reportError(`Не удалось показать видеокадр: ${errorMessage(error)}`, `video-${userId}`)
@@ -1055,17 +1197,28 @@ export class StudioMedia {
   private getRemotePeer(userId: string): RemotePeer {
     let peer = this.remotes.get(userId)
     if (!peer) {
-      peer = { userId, decoder: null, gain: null, nextPlayTime: 0, videoUrl: null }
+      peer = { userId, decoder: null, gain: null, nextPlayTime: 0, scheduledSources: new Map(), videoUrl: null }
       this.remotes.set(userId, peer)
     }
     return peer
   }
 
-  private sendJam(kind: number, payload: Uint8Array): void {
+  private sendJam(kind: number, payload: Uint8Array): boolean {
     const socket = this.ws
     const roomUuid = this.roomUuid
     const userUuid = this.userUuid
-    if (!socket || socket.readyState !== WebSocket.OPEN || !roomUuid || !userUuid || this.closed) return
+    const payloadLimit = kind === JAM_VIDEO ? MAX_VIDEO_PAYLOAD : MAX_AUDIO_PAYLOAD
+    if (payload.byteLength === 0 || payload.byteLength > payloadLimit) return false
+    if (!socket || socket.readyState !== WebSocket.OPEN || !roomUuid || !userUuid || this.closed) {
+      this.recordSocketDrop(kind)
+      return false
+    }
+    if (socket.bufferedAmount > MAX_SOCKET_BUFFERED_BYTES) {
+      // WebSocket has no packet TTL. Drop new real-time media instead of
+      // queueing seconds of stale audio/video behind a slow connection.
+      this.recordSocketDrop(kind)
+      return false
+    }
     const buffer = new ArrayBuffer(JAM_HEADER_SIZE + payload.byteLength)
     const bytes = new Uint8Array(buffer)
     bytes.set(JAM_MAGIC, 0)
@@ -1080,8 +1233,23 @@ export class StudioMedia {
     try {
       socket.send(bytes)
       if (kind === JAM_AUDIO) this.recordAudioStat('sent')
+      else {
+        this.recordVideoStat('sent')
+        this.publishVideoStats()
+      }
+      return true
     } catch (error) {
+      this.recordSocketDrop(kind)
       this.reportError(`Не удалось отправить медиапакет: ${errorMessage(error)}`, 'socket-send')
+      return false
+    }
+  }
+
+  private recordSocketDrop(kind: number): void {
+    if (kind === JAM_AUDIO) this.recordAudioStat('socketDropped')
+    else if (kind === JAM_VIDEO) {
+      this.recordVideoStat('skipped')
+      this.publishVideoStats()
     }
   }
 
@@ -1106,12 +1274,46 @@ export class StudioMedia {
     this.callbacks.onAudioStats({ ...this.audioStats })
   }
 
+  private recordVideoStat(key: 'sent' | 'received' | 'skipped' | 'encodeFailures'): void {
+    if (this.closed) return
+    this.videoStats[key] += 1
+    this.publishVideoStats()
+  }
+
+  private publishVideoStats(): void {
+    if (!this.closed) this.callbacks.onVideoStats({ ...this.videoStats })
+  }
+
+  private resetVideoStats(): void {
+    Object.assign(this.videoStats, {
+      sent: 0,
+      received: 0,
+      skipped: 0,
+      encodeFailures: 0,
+      lastBytes: 0,
+      maxBytes: 0,
+      width: 0,
+      height: 0,
+      quality: 0,
+    })
+    this.publishVideoStats()
+  }
+
   private resetAudioStats(): void {
     if (this.audioStatsTimer !== null) clearTimeout(this.audioStatsTimer)
     this.audioStatsTimer = null
-    this.audioStats.sent = 0
-    this.audioStats.received = 0
-    this.audioStats.decodedScheduled = 0
+    Object.assign(this.audioStats, {
+      sent: 0,
+      received: 0,
+      decodedScheduled: 0,
+      captureDropped: 0,
+      decodeDropped: 0,
+      pendingDropped: 0,
+      playbackResets: 0,
+      socketDropped: 0,
+      jitterBufferMs: 0,
+      outputLatencyMs: 0,
+    })
     this.lastAudioStatsEmit = 0
     this.callbacks.onAudioStats({ ...this.audioStats })
   }
@@ -1201,6 +1403,16 @@ export class StudioMedia {
           // Already closed.
         }
       }
+      for (const source of peer.scheduledSources.keys()) {
+        source.onended = null
+        try {
+          source.stop()
+        } catch {
+          // Already stopped.
+        }
+        source.disconnect()
+      }
+      peer.scheduledSources.clear()
       peer.gain?.disconnect()
       if (peer.videoUrl) {
         URL.revokeObjectURL(peer.videoUrl)
@@ -1217,6 +1429,7 @@ export class StudioMedia {
     if (this.audioStatsTimer !== null) clearTimeout(this.audioStatsTimer)
     this.audioStatsTimer = null
     this.cameraGeneration += 1
+    this.microphoneOperation += 1
     this.loopOperation += 1
     this.disconnectSocket()
     this.clearRemotes()

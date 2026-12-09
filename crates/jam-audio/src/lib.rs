@@ -42,12 +42,34 @@ pub(crate) const FRAME_SAMPLES: usize = FRAME_SIZE * CHANNELS as usize;
 pub(crate) const LOCAL_RING: usize = SAMPLE_RATE as usize * CHANNELS as usize;
 /// Ёмкость кольца мониторинга собственного входа: ~0.5 с стерео.
 pub(crate) const MONITOR_RING: usize = SAMPLE_RATE as usize * CHANNELS as usize / 2;
+const MAX_INPUT_GAIN: f32 = 2.0;
+
+pub(crate) fn normalize_input_gain(gain: f32) -> f32 {
+    if gain.is_nan() {
+        1.0
+    } else {
+        gain.clamp(0.0, MAX_INPUT_GAIN)
+    }
+}
 
 /// Информация об аудиоустройстве.
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
     pub name: String,
     pub is_default: bool,
+}
+
+/// Фактические параметры открытого потока захвата.
+///
+/// Они могут отличаться от 48 кГц stereo: несовпадающие частота и число каналов
+/// нормализуются в потоке `jam-capture` до кодирования Opus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureInfo {
+    pub device_name: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// Размер буфера в кадрах на канал; `None` — выбран драйвером.
+    pub buffer_frames: Option<u32>,
 }
 
 /// Хэндл аудиопотока cpal.
@@ -118,10 +140,7 @@ impl AudioEngine {
 
     /// Устройства захвата: микрофоны, линейные входы, Stereo Mix.
     pub fn input_devices(&self) -> Vec<DeviceInfo> {
-        let default = self
-            .host
-            .default_input_device()
-            .and_then(|d| d.name().ok());
+        let default = self.host.default_input_device().and_then(|d| d.name().ok());
         self.host
             .input_devices()
             .map(|it| {
@@ -174,7 +193,12 @@ impl AudioEngine {
     /// Остановить захват (idempotent).
     pub fn stop_capture(&self) {
         if let Some(h) = self.capture.lock().take() {
-            let capture::CaptureHandle { stop, stream, worker } = h;
+            let capture::CaptureHandle {
+                stop,
+                stream,
+                worker,
+                ..
+            } = h;
             stop.store(true, Ordering::SeqCst);
             drop(stream); // прекращаем приток данных в ring
             let _ = worker.join(); // поток дочитает остаток и завершится
@@ -205,11 +229,16 @@ impl AudioEngine {
     }
 
     /// Подмешать локальный PCM (семплер/лупер), f32 interleaved stereo 48 кГц.
-    /// Идёт и в отправляемый поток, и в локальный вывод. При переполнении
-    /// кольца (~1 с) новые данные обрезаются.
+    /// Идёт по одному разу в отправляемый поток и в локальный вывод. При
+    /// переполнении кольца (~1 с) новые данные обрезаются.
     pub fn push_local_pcm(&self, samples: &[f32]) {
         self.shared.local_capture_prod.lock().push_slice(samples);
         self.shared.local_playback_prod.lock().push_slice(samples);
+    }
+
+    /// Параметры фактически открытого входа; `None`, если захват остановлен.
+    pub fn capture_info(&self) -> Option<CaptureInfo> {
+        self.capture.lock().as_ref().map(|h| h.info.clone())
     }
 
     /// Mute собственного отправляемого потока (отправляются кадры тишины).
@@ -217,11 +246,11 @@ impl AudioEngine {
         self.shared.muted.store(muted, Ordering::Relaxed);
     }
 
-    /// Gain собственного входа, 0.0..=1.0.
+    /// Gain собственного входа, 0.0..=2.0 (соответствует UI 0–200 %).
     pub fn set_input_gain(&self, gain: f32) {
         self.shared
             .input_gain
-            .store(gain.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+            .store(normalize_input_gain(gain).to_bits(), Ordering::Relaxed);
     }
 
     /// Локальный мониторинг собственного входа. По умолчанию ВЫКЛ
@@ -271,5 +300,20 @@ mod tests {
     fn engine_is_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<AudioEngine>();
+    }
+
+    #[test]
+    fn input_gain_matches_ui_range_and_rejects_nan() {
+        assert_eq!(normalize_input_gain(-1.0), 0.0);
+        assert_eq!(normalize_input_gain(0.5), 0.5);
+        assert_eq!(normalize_input_gain(1.5), 1.5);
+        assert_eq!(normalize_input_gain(3.0), 2.0);
+        assert_eq!(normalize_input_gain(f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn local_monitor_is_disabled_on_engine_creation() {
+        let engine = AudioEngine::new().expect("cpal host должен создаваться без устройств");
+        assert!(!engine.shared.monitor_enabled.load(Ordering::Relaxed));
     }
 }
