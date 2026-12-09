@@ -13,14 +13,16 @@ copy /y "..\target\release\jam-server.exe" package\ >nul || (echo ОШИБКА: 
 copy /y "..\assets\icon.ico" package\ >nul
 copy /y "..\assets\logo.jpg" package\ >nul
 copy /y "..\README.md" package\ >nul
+if not exist package\docs mkdir package\docs
+copy /y "..\docs\audio-interfaces.md" package\docs\ >nul
 copy /y src\install.bat package\ >nul
 copy /y src\install.ps1 package\ >nul
 copy /y src\uninstall.bat package\ >nul
 copy /y src\uninstall.ps1 package\ >nul
 
-REM IExpress — GUI-приложение, его код возврата недостоверен: ждём через start /wait
-REM и проверяем результат по факту наличия файла.
-start "" /wait "%SystemRoot%\System32\iexpress.exe" /N /Q "%~dp0fork_jam.sed"
+REM IExpress — GUI-приложение, его код возврата недостоверен:
+REM проверяем результат по факту наличия файла.
+"%SystemRoot%\System32\iexpress.exe" /N /Q "%~dp0fork_jam.sed"
 if not exist output\fork_jam_setup_0.1.0.exe (echo ОШИБКА: установщик не собран & exit /b 1)
 
 echo.

@@ -44,6 +44,7 @@ Source: "..\target\release\jam-server.exe"; DestDir: "{app}"; Components: server
 Source: "..\assets\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\logo.jpg"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion isreadme
+Source: "..\docs\audio-interfaces.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\fork_jam"; Filename: "{app}\fork_jam.exe"; IconFilename: "{app}\icon.ico"

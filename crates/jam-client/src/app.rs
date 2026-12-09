@@ -11,7 +11,7 @@ use jam_core::{Participant, RoomInfo, UserId, FRAME_SIZE, SAMPLE_RATE};
 
 use crate::net::{NetCmd, NetEvent, NetHandle};
 use crate::sampler::Bus;
-use crate::settings::Settings;
+use crate::settings::{LatencyMode, Settings};
 use crate::video::{self, CameraSystem};
 
 /// Встроенная эмблема приложения (PNG с прозрачным фоном: вилка + гриф-сердце).
@@ -83,9 +83,9 @@ pub struct JamApp {
     chat_input: String,
 
     // --- аудио ---
-    engine: Option<jam_audio::AudioEngine>,
+    engine: Option<Arc<jam_audio::AudioEngine>>,
     audio_error: Option<String>,
-    audio_tx: Option<tokio::sync::mpsc::UnboundedSender<Bytes>>,
+    audio_tx: Option<tokio::sync::mpsc::Sender<Bytes>>,
     input_devices: Vec<jam_audio::DeviceInfo>,
     output_devices: Vec<jam_audio::DeviceInfo>,
     muted: bool,
@@ -138,9 +138,9 @@ impl JamApp {
         let net = NetHandle::spawn(rt.handle());
         let settings = Settings::load();
 
-        // Канал Opus-кадров: приёмник отдаём сети сразу (до появления движка),
-        // передатчик уйдёт в engine.start_capture при входе в комнату.
-        let (audio_tx, audio_rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+        // Не больше четырёх Opus-кадров (20 мс): при stall сети свежий звук
+        // важнее архива устаревших кадров. Переполнение учитывает jam-audio.
+        let (audio_tx, audio_rx) = tokio::sync::mpsc::channel::<Bytes>(4);
         net.send(NetCmd::SetAudioSource(Arc::new(tokio::sync::Mutex::new(
             audio_rx,
         ))));
@@ -309,15 +309,6 @@ impl JamApp {
                     self.chat.drain(..self.chat.len() - 500);
                 }
             }
-            NetEvent::RemoteAudio {
-                user_id,
-                seq,
-                payload,
-            } => {
-                if let Some(e) = &self.engine {
-                    e.submit_remote_frame(user_id, seq, payload);
-                }
-            }
             NetEvent::RemoteVideo { user_id, jpeg } => {
                 if let Some(img) = video::decode_jpeg(&jpeg) {
                     match self.remote_tex.get_mut(&user_id) {
@@ -371,8 +362,15 @@ impl JamApp {
         if self.engine.is_none() && self.audio_error.is_none() {
             match jam_audio::AudioEngine::new() {
                 Ok(e) => {
+                    let e = Arc::new(e);
                     self.input_devices = e.input_devices();
                     self.output_devices = e.output_devices();
+                    let sink = e.clone();
+                    self.net.send(NetCmd::SetAudioSink(Some(Arc::new(
+                        move |user_id, seq, payload| {
+                            sink.submit_remote_frame(user_id, seq, payload);
+                        },
+                    ))));
                     self.engine = Some(e);
                 }
                 Err(e) => {
@@ -382,7 +380,11 @@ impl JamApp {
             }
         }
         if let (Some(e), Some(tx)) = (&mut self.engine, &self.audio_tx) {
-            match e.start_capture(self.settings.input_device.as_deref(), tx.clone()) {
+            match e.start_capture(
+                self.settings.input_device.as_deref(),
+                tx.clone(),
+                self.settings.latency.into(),
+            ) {
                 Ok(()) => {
                     if let Some(info) = e.capture_info() {
                         self.status = format!(
@@ -393,7 +395,10 @@ impl JamApp {
                 }
                 Err(err) => self.status = format!("Захват звука: {err}"),
             }
-            if let Err(err) = e.start_playback(self.settings.output_device.as_deref()) {
+            if let Err(err) = e.start_playback(
+                self.settings.output_device.as_deref(),
+                self.settings.latency.into(),
+            ) {
                 self.status = format!("Вывод звука: {err}");
             }
             e.set_muted(self.muted);
@@ -419,7 +424,8 @@ impl JamApp {
             return;
         }
         self.pump_acc += dt.as_secs_f64() * SAMPLE_RATE as f64;
-        let cap = (SAMPLE_RATE / 4) as usize; // не более 250 мс за проход
+        // После UI stall не проигрываем накопленные 250 мс старого материала.
+        let cap = (SAMPLE_RATE / 20) as usize; // не более 50 мс за проход
         let mut frames = self.pump_acc as usize;
         if frames > cap {
             frames = cap;
@@ -1119,6 +1125,7 @@ impl JamApp {
         // Левая панель: мои настройки + участники
         let mut input_device_changed = false;
         let mut output_device_changed = false;
+        let mut latency_changed = false;
         let mut refresh_devices = false;
         egui::Panel::left("left_room")
             .default_size(300.0)
@@ -1208,6 +1215,23 @@ impl JamApp {
                             ),
                         );
                     }
+                    if let Some(t) = self.engine.as_ref().and_then(|e| e.capture_telemetry()) {
+                        let requested = t
+                            .requested_frames
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| "драйвер".to_string());
+                        let callback = match (t.last_callback_frames, t.last_callback_ms) {
+                            (Some(frames), Some(ms)) => format!("{frames} кадров · {ms:.1} мс"),
+                            _ => "ожидание данных".to_string(),
+                        };
+                        Self::muted(
+                            ui,
+                            &format!(
+                                "Вход: запрошено {requested}; callback {callback}; переполнения {} · сетевые дропы {}",
+                                t.ring_overflows, t.outgoing_drops
+                            ),
+                        );
+                    }
                     if Self::device_combo(
                         ui,
                         "Устройство воспроизведения",
@@ -1216,6 +1240,60 @@ impl JamApp {
                     ) {
                         output_device_changed = true;
                     }
+                    if let Some(t) = self.engine.as_ref().and_then(|e| e.playback_telemetry()) {
+                        let requested = t
+                            .requested_frames
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| "драйвер".to_string());
+                        let callback = match (t.last_callback_frames, t.last_callback_ms) {
+                            (Some(frames), Some(ms)) => format!("{frames} кадров · {ms:.1} мс"),
+                            _ => "ожидание данных".to_string(),
+                        };
+                        Self::muted(
+                            ui,
+                            &format!(
+                                "Выход: запрошено {requested}; callback {callback}; ошибки потока {}",
+                                t.stream_errors
+                            ),
+                        );
+                    }
+
+                    ui.add_space(6.0);
+                    Self::muted(ui, "Профиль задержки");
+                    let latency_before = self.settings.latency;
+                    egui::ComboBox::from_id_salt("audio-latency-profile")
+                        .selected_text(match self.settings.latency {
+                            LatencyMode::Auto => "Авто — низкая",
+                            LatencyMode::Low => "Минимальная — тестировать",
+                            LatencyMode::Stable => "Стабильная",
+                        })
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.settings.latency,
+                                LatencyMode::Auto,
+                                "Авто — низкая",
+                            );
+                            ui.selectable_value(
+                                &mut self.settings.latency,
+                                LatencyMode::Low,
+                                "Минимальная — тестировать",
+                            );
+                            ui.selectable_value(
+                                &mut self.settings.latency,
+                                LatencyMode::Stable,
+                                "Стабильная",
+                            );
+                        });
+                    latency_changed = self.settings.latency != latency_before;
+                    Self::muted(
+                        ui,
+                        "Авто пробует 240 кадров, затем 480 и режим драйвера. Минимальная начинает с 64: при треске выберите Стабильную.",
+                    );
+                    Self::muted(
+                        ui,
+                        "Callback — измеренный блок WASAPI, не полная задержка карты, сети и акустики.",
+                    );
                     if ui.button("Обновить список устройств").clicked() {
                         refresh_devices = true;
                     }
@@ -1293,7 +1371,11 @@ impl JamApp {
         if input_device_changed {
             self.settings.save();
             if let (Some(e), Some(tx)) = (&mut self.engine, &self.audio_tx) {
-                match e.start_capture(self.settings.input_device.as_deref(), tx.clone()) {
+                match e.start_capture(
+                    self.settings.input_device.as_deref(),
+                    tx.clone(),
+                    self.settings.latency.into(),
+                ) {
                     Ok(()) => {
                         if let Some(info) = e.capture_info() {
                             self.status = format!(
@@ -1309,10 +1391,18 @@ impl JamApp {
         if output_device_changed {
             self.settings.save();
             if let Some(e) = &mut self.engine {
-                if let Err(err) = e.start_playback(self.settings.output_device.as_deref()) {
+                if let Err(err) = e.start_playback(
+                    self.settings.output_device.as_deref(),
+                    self.settings.latency.into(),
+                ) {
                     self.status = format!("Вывод звука: {err}");
                 }
             }
+        }
+        if latency_changed {
+            self.settings.save();
+            self.start_audio();
+            self.status = "Профиль задержки применён: вход и вывод перезапущены".to_string();
         }
 
         // Центральная панель: видео, семплер/лупер, чат

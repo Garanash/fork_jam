@@ -4,6 +4,28 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LatencyMode {
+    /// Баланс низкой задержки и устойчивости на неизвестном драйвере.
+    #[default]
+    Auto,
+    /// Явный экспериментальный минимум: 64–240 кадров с fallback.
+    Low,
+    /// Более устойчивые буферы для слабого ПК и проблемных драйверов.
+    Stable,
+}
+
+impl From<LatencyMode> for jam_audio::LatencyProfile {
+    fn from(mode: LatencyMode) -> Self {
+        match mode {
+            LatencyMode::Auto => Self::Auto,
+            LatencyMode::Low => Self::Low,
+            LatencyMode::Stable => Self::Stable,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -17,6 +39,8 @@ pub struct Settings {
     pub input_device: Option<String>,
     /// Имя выбранного выходного аудиоустройства (None = по умолчанию).
     pub output_device: Option<String>,
+    /// Профиль буферов входа и вывода.
+    pub latency: LatencyMode,
 }
 
 impl Default for Settings {
@@ -27,6 +51,7 @@ impl Default for Settings {
             token: String::new(),
             input_device: None,
             output_device: None,
+            latency: LatencyMode::Auto,
         }
     }
 }
@@ -91,5 +116,16 @@ mod tests {
     fn missing_input_device_means_windows_default() {
         let settings: Settings = toml::from_str("").expect("пустые настройки используют default");
         assert_eq!(settings.input_device, None);
+        assert_eq!(settings.latency, LatencyMode::Auto);
+    }
+
+    #[test]
+    fn latency_profile_survives_settings_round_trip() {
+        let mut settings = Settings::default();
+        settings.latency = LatencyMode::Low;
+        let encoded = toml::to_string(&settings).expect("профиль сериализуется");
+        assert!(encoded.contains("latency = \"low\""));
+        let decoded: Settings = toml::from_str(&encoded).expect("профиль разбирается");
+        assert_eq!(decoded.latency, LatencyMode::Low);
     }
 }

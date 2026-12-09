@@ -2,10 +2,10 @@
 //!
 //! Передача: cpal input → lock-free ring (`ringbuf`) → поток `jam-capture`
 //! (маппинг каналов → линейный ресемплинг в 48 кГц → gain/mute → подмес
-//! локального PCM → монитор-кольцо → Opus 5 мс) → `UnboundedSender<Bytes>`.
+//! локального PCM → монитор-кольцо → Opus 5 мс) → bounded `mpsc::Sender<Bytes>`.
 //!
 //! Приём: [`AudioEngine::submit_remote_frame`] → джиттер-буфер участника
-//! (цель 3 кадра = 15 мс) → Opus-декодер с PLC → микшер (+ локальный PCM
+//! (цель 2 кадра = 10 мс) → Opus-декодер с PLC → микшер (+ локальный PCM
 //! семплера/лупера, + монитор собственного входа) → мягкий лимитер (tanh)
 //! → cpal output.
 //!
@@ -27,9 +27,10 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cpal::traits::{DeviceTrait, HostTrait};
+use cpal::{BufferSize, SampleFormat, StreamConfig};
 use parking_lot::Mutex;
 use ringbuf::{HeapProducer, HeapRb};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{Sender, UnboundedSender};
 use uuid::Uuid;
 
 use jam_core::{CHANNELS, FRAME_SIZE, SAMPLE_RATE};
@@ -38,11 +39,69 @@ pub use error::AudioError;
 
 /// Сэмплов f32 в одном кадре (interleaved stereo).
 pub(crate) const FRAME_SAMPLES: usize = FRAME_SIZE * CHANNELS as usize;
-/// Ёмкость кольца локального PCM (семплер/лупер): ~1 с стерео.
-pub(crate) const LOCAL_RING: usize = SAMPLE_RATE as usize * CHANNELS as usize;
-/// Ёмкость кольца мониторинга собственного входа: ~0.5 с стерео.
-pub(crate) const MONITOR_RING: usize = SAMPLE_RATE as usize * CHANNELS as usize / 2;
+/// Ёмкость кольца локального PCM (семплер/лупер): 100 мс стерео.
+pub(crate) const LOCAL_RING: usize = SAMPLE_RATE as usize * CHANNELS as usize / 10;
+/// Ёмкость кольца мониторинга собственного входа: 50 мс стерео.
+pub(crate) const MONITOR_RING: usize = SAMPLE_RATE as usize * CHANNELS as usize / 20;
 const MAX_INPUT_GAIN: f32 = 2.0;
+
+/// Профиль запрашиваемых размеров буфера для аудиопотоков.
+///
+/// `Fixed` в CPAL — только запрос драйверу, а не гарантия hardware buffer или
+/// размера колбэка. В частности, WASAPI может проигнорировать малый fixed buffer;
+/// фактический последний размер колбэка доступен в телеметрии.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LatencyProfile {
+    #[default]
+    Auto,
+    Low,
+    Stable,
+}
+
+impl LatencyProfile {
+    fn buffer_candidates(self) -> &'static [u32] {
+        match self {
+            Self::Auto => &[240, 480],
+            Self::Low => &[64, 128, 240, 480],
+            Self::Stable => &[480, 960],
+        }
+    }
+}
+
+/// Общий план попыток: для каждой подходящей конфигурации все buffer candidates
+/// выбранного профиля, затем `Default`; после них — default config устройства.
+pub(crate) fn config_candidates(
+    profile: LatencyProfile,
+    preferred: Vec<(StreamConfig, SampleFormat)>,
+    default: (StreamConfig, SampleFormat),
+) -> Vec<(StreamConfig, SampleFormat)> {
+    let buffers = profile.buffer_candidates();
+    let mut candidates = Vec::with_capacity((preferred.len() + 1) * (buffers.len() + 1));
+    for (cfg, format) in preferred.into_iter().chain(std::iter::once(default)) {
+        for &frames in buffers {
+            let mut candidate = cfg.clone();
+            candidate.buffer_size = BufferSize::Fixed(frames);
+            push_unique_config(&mut candidates, candidate, format);
+        }
+        let mut driver_buffer = cfg;
+        driver_buffer.buffer_size = BufferSize::Default;
+        push_unique_config(&mut candidates, driver_buffer, format);
+    }
+    candidates
+}
+
+fn push_unique_config(
+    candidates: &mut Vec<(StreamConfig, SampleFormat)>,
+    cfg: StreamConfig,
+    format: SampleFormat,
+) {
+    if !candidates
+        .iter()
+        .any(|(existing, existing_format)| *existing == cfg && *existing_format == format)
+    {
+        candidates.push((cfg, format));
+    }
+}
 
 pub(crate) fn normalize_input_gain(gain: f32) -> f32 {
     if gain.is_nan() {
@@ -59,7 +118,7 @@ pub struct DeviceInfo {
     pub is_default: bool,
 }
 
-/// Фактические параметры открытого потока захвата.
+/// Параметры открытого потока захвата.
 ///
 /// Они могут отличаться от 48 кГц stereo: несовпадающие частота и число каналов
 /// нормализуются в потоке `jam-capture` до кодирования Opus.
@@ -68,8 +127,37 @@ pub struct CaptureInfo {
     pub device_name: String,
     pub sample_rate: u32,
     pub channels: u16,
-    /// Размер буфера в кадрах на канал; `None` — выбран драйвером.
+    /// Запрошенный размер буфера в кадрах на канал; `None` — `BufferSize::Default`.
+    /// Это не подтверждённый hardware buffer и не измеренный размер колбэка.
     pub buffer_frames: Option<u32>,
+}
+
+/// Атомарно обновляемые данные захвата, собранные в снимок для периодического UI poll.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CaptureTelemetry {
+    /// Последний запрошенный `BufferSize::Fixed`; не обещание драйвера/WASAPI.
+    pub requested_frames: Option<u32>,
+    /// Измеренное число sample frames в последнем input-колбэке.
+    pub last_callback_frames: Option<u32>,
+    /// Длительность последнего колбэка по фактической частоте входа.
+    pub last_callback_ms: Option<f32>,
+    /// Число input-колбэков, в которых кольцо не приняло всю порцию.
+    pub ring_overflows: u64,
+    /// Число Opus-кадров, отброшенных из-за полного bounded outgoing channel.
+    pub outgoing_drops: u64,
+}
+
+/// Снимок состояния воспроизведения для периодического UI poll.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlaybackTelemetry {
+    /// Последний запрошенный `BufferSize::Fixed`; не обещание драйвера/WASAPI.
+    pub requested_frames: Option<u32>,
+    /// Измеренное число sample frames в последнем output-колбэке.
+    pub last_callback_frames: Option<u32>,
+    /// Длительность последнего колбэка по фактической частоте выхода.
+    pub last_callback_ms: Option<f32>,
+    /// Число ошибок, сообщённых error-колбэком текущего output stream.
+    pub stream_errors: u64,
 }
 
 /// Хэндл аудиопотока cpal.
@@ -89,6 +177,7 @@ unsafe impl Sync for SendSyncStream {}
 /// не удерживаются RT-колбэком захвата (там только lock-free ring).
 pub(crate) struct Shared {
     playback: Mutex<playback::PlaybackShared>,
+    playback_telemetry: Arc<playback::PlaybackTelemetryState>,
     /// Продюсер локального PCM в тракт отправки (заменяется при start_capture).
     local_capture_prod: Mutex<HeapProducer<f32>>,
     /// Продюсер локального PCM в локальный вывод.
@@ -121,6 +210,7 @@ impl AudioEngine {
 
         let shared = Arc::new(Shared {
             playback: Mutex::new(playback::PlaybackShared::new(local_cons, monitor_cons)),
+            playback_telemetry: Arc::new(playback::PlaybackTelemetryState::default()),
             local_capture_prod: Mutex::new(local_capture_prod),
             local_playback_prod: Mutex::new(local_playback_prod),
             muted: AtomicBool::new(false),
@@ -177,15 +267,17 @@ impl AudioEngine {
             .unwrap_or_default()
     }
 
-    /// Запустить захват + кодирование; Opus-кадры (5 мс) приходят в `tx`.
+    /// Запустить захват + кодирование; Opus-кадры (5 мс) приходят в bounded `tx`.
+    /// Если канал заполнен, кадр отбрасывается и увеличивается `outgoing_drops`.
     /// Повторный вызов останавливает предыдущий захват.
     pub fn start_capture(
-        &mut self,
+        &self,
         device_name: Option<&str>,
-        tx: UnboundedSender<Bytes>,
+        tx: Sender<Bytes>,
+        latency: LatencyProfile,
     ) -> anyhow::Result<()> {
         self.stop_capture();
-        let handle = capture::start(&self.host, device_name, self.shared.clone(), tx)?;
+        let handle = capture::start(&self.host, device_name, self.shared.clone(), tx, latency)?;
         *self.capture.lock() = Some(handle);
         Ok(())
     }
@@ -206,9 +298,13 @@ impl AudioEngine {
     }
 
     /// Запустить воспроизведение. Повторный вызов перезапускает вывод.
-    pub fn start_playback(&mut self, device_name: Option<&str>) -> anyhow::Result<()> {
+    pub fn start_playback(
+        &self,
+        device_name: Option<&str>,
+        latency: LatencyProfile,
+    ) -> anyhow::Result<()> {
         self.stop_playback();
-        let stream = playback::start(&self.host, device_name, self.shared.clone())?;
+        let stream = playback::start(&self.host, device_name, self.shared.clone(), latency)?;
         *self.playback_stream.lock() = Some(SendSyncStream(stream));
         Ok(())
     }
@@ -230,7 +326,7 @@ impl AudioEngine {
 
     /// Подмешать локальный PCM (семплер/лупер), f32 interleaved stereo 48 кГц.
     /// Идёт по одному разу в отправляемый поток и в локальный вывод. При
-    /// переполнении кольца (~1 с) новые данные обрезаются.
+    /// переполнении кольца (100 мс) новые данные обрезаются.
     pub fn push_local_pcm(&self, samples: &[f32]) {
         self.shared.local_capture_prod.lock().push_slice(samples);
         self.shared.local_playback_prod.lock().push_slice(samples);
@@ -239,6 +335,17 @@ impl AudioEngine {
     /// Параметры фактически открытого входа; `None`, если захват остановлен.
     pub fn capture_info(&self) -> Option<CaptureInfo> {
         self.capture.lock().as_ref().map(|h| h.info.clone())
+    }
+
+    /// Снимок телеметрии текущего захвата; `None`, если захват остановлен.
+    pub fn capture_telemetry(&self) -> Option<CaptureTelemetry> {
+        self.capture.lock().as_ref().map(|h| h.telemetry.snapshot())
+    }
+
+    /// Снимок телеметрии текущего вывода; `None`, если воспроизведение остановлено.
+    pub fn playback_telemetry(&self) -> Option<PlaybackTelemetry> {
+        self.playback_stream.lock().as_ref()?;
+        Some(self.shared.playback_telemetry.snapshot())
     }
 
     /// Mute собственного отправляемого потока (отправляются кадры тишины).

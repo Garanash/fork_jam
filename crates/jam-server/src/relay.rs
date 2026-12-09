@@ -20,6 +20,7 @@ pub async fn run(media_port: u16, rooms: RoomStore, table: RelayTable) -> anyhow
     tracing::info!(port = media_port, "UDP медиа-релей слушает");
 
     let mut buf = vec![0u8; 64 * 1024];
+    let mut targets: Vec<SocketAddr> = Vec::with_capacity(8);
     loop {
         let (n, src) = socket.recv_from(&mut buf).await?;
         let raw = &buf[..n];
@@ -64,16 +65,18 @@ pub async fn run(media_port: u16, rooms: RoomStore, table: RelayTable) -> anyhow
                 }
                 // Fan-out сырых байтов всем известным участникам комнаты,
                 // кроме отправителя. Без перекодирования — zero-copy ретрансляция.
-                // Адреса сначала собираем в Vec, чтобы не держать блокировку
-                // шарда DashMap через await.
-                let targets: Vec<SocketAddr> = table
-                    .iter()
-                    .filter(|e| e.key().0 == pkt.room_id && e.key().1 != pkt.user_id)
-                    .map(|e| *e.value())
-                    .collect();
-                for dst in targets {
-                    if let Err(e) = socket.send_to(raw, dst).await {
-                        tracing::trace!(%dst, error = %e, "ошибка пересылки UDP-пакета");
+                // Не ждём готовности сокета: для live-звука свежий пакет лучше,
+                // чем очередь устаревших пакетов за медленным видео.
+                targets.clear();
+                targets.extend(
+                    table
+                        .iter()
+                        .filter(|e| e.key().0 == pkt.room_id && e.key().1 != pkt.user_id)
+                        .map(|e| *e.value()),
+                );
+                for &dst in &targets {
+                    if let Err(e) = socket.try_send_to(raw, dst) {
+                        tracing::trace!(%dst, error = %e, "UDP-пакет отброшен без ожидания сокета");
                     }
                 }
             }

@@ -8,6 +8,7 @@
 //! ring к колбэку» добавила бы лишний буфер задержки.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use bytes::Bytes;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -18,16 +19,16 @@ use uuid::Uuid;
 use jam_core::{FRAME_SIZE, SAMPLE_RATE};
 
 use crate::resample::RateConverter;
-use crate::{AudioError, Shared, FRAME_SAMPLES};
+use crate::{
+    config_candidates, AudioError, LatencyProfile, PlaybackTelemetry, Shared, FRAME_SAMPLES,
+};
 
-/// Целевая глубина джиттер-буфера: 3 кадра × 5 мс = 15 мс.
-const JITTER_TARGET: usize = 3;
-/// Защитный потолок буфера (80 мс) — ограничивает накопление задержки.
-const JITTER_MAX: usize = 16;
+/// Целевая глубина джиттер-буфера: 2 кадра × 5 мс = 10 мс.
+const JITTER_TARGET: usize = 2;
+/// Защитный потолок буфера: 8 кадров × 5 мс = 40 мс.
+const JITTER_MAX: usize = 8;
 /// Скачок seq больше этого значения = ресинхронизация потока.
 const RESYNC_JUMP: i32 = 64;
-/// Желаемый размер буфера устройства (сэмплов на канал) = 10 мс при 48 кГц.
-const DESIRED_BUFFER: u32 = 480;
 
 enum Pop {
     /// Есть кадр — декодировать.
@@ -64,21 +65,41 @@ impl JitterBuffer {
     fn push(&mut self, seq: u32, payload: Bytes) {
         if let Some(next) = self.next_seq {
             let diff = seq.wrapping_sub(next) as i32;
-            if diff < 0 {
-                // Опоздал: этот момент уже проигран/пропущен.
-                return;
-            }
-            if diff > RESYNC_JUMP {
-                // Большой скачок (рестарт отправителя?) — ресинк.
+            if diff > RESYNC_JUMP || diff < -RESYNC_JUMP {
+                // Большой скачок в любую сторону (рестарт отправителя?) — ресинк.
                 self.reset();
+            } else if diff < 0 {
+                if self.started {
+                    // Небольшое отставание: момент уже проигран/пропущен.
+                    return;
+                }
+                // До старта более ранний seq — это reorder, а не late packet.
+                self.next_seq = Some(seq);
             }
         }
+        if self.next_seq.is_none() {
+            self.next_seq = Some(seq);
+        }
+
+        // Повтор уже ожидающегося кадра не должен вытеснять соседние.
+        if self.frames.contains_key(&seq) {
+            self.frames.insert(seq, payload);
+            return;
+        }
         if self.frames.len() >= JITTER_MAX {
-            // Переполнение: выбрасываем самый старый кадр, чтобы не растить
-            // задержку; дыра будет закрыта PLC.
-            if let Some(&first) = self.frames.keys().next() {
-                self.frames.remove(&first);
-                self.next_seq = Some(first.wrapping_add(1));
+            // Переполнение: выбрасываем ближайший к ожидаемому seq, чтобы не
+            // накапливать задержку. Пропуск ожидаемого будет закрыт PLC.
+            let next = self.next_seq.unwrap_or(seq);
+            let oldest = self
+                .frames
+                .keys()
+                .min_by_key(|candidate| candidate.wrapping_sub(next))
+                .copied();
+            if let Some(oldest) = oldest {
+                self.frames.remove(&oldest);
+                if oldest == next {
+                    self.next_seq = Some(next.wrapping_add(1));
+                }
             }
         }
         self.frames.insert(seq, payload);
@@ -92,14 +113,18 @@ impl JitterBuffer {
                 return Pop::Wait;
             }
         }
-        match self.frames.keys().next().copied() {
-            Some(seq) => {
-                let payload = self.frames.remove(&seq).expect("key exists");
-                self.next_seq = Some(seq.wrapping_add(1));
-                Pop::Frame(payload)
-            }
-            None => Pop::Plc,
-        }
+
+        let expected = self.next_seq.expect("started buffer has next_seq");
+        // Строго ожидаемый seq: более поздний кадр не может перескочить gap.
+        // После PLC next_seq всё равно продвигается, поэтому pop не может
+        // воспроизвести будущий кадр раньше времени и вызвать щелчок/сдвиг.
+        let result = self
+            .frames
+            .remove(&expected)
+            .map(Pop::Frame)
+            .unwrap_or(Pop::Plc);
+        self.next_seq = Some(expected.wrapping_add(1));
+        result
     }
 }
 
@@ -310,25 +335,57 @@ impl PlaybackShared {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct PlaybackTelemetryState {
+    requested_frames: AtomicU32,
+    sample_rate: AtomicU32,
+    last_callback_frames: AtomicU32,
+    stream_errors: AtomicU64,
+}
+
+impl PlaybackTelemetryState {
+    fn configure(&self, cfg: &StreamConfig) {
+        let requested = match cfg.buffer_size {
+            BufferSize::Fixed(frames) => frames,
+            BufferSize::Default => 0,
+        };
+        self.requested_frames.store(requested, Ordering::Relaxed);
+        self.sample_rate.store(cfg.sample_rate.0, Ordering::Relaxed);
+        self.last_callback_frames.store(0, Ordering::Relaxed);
+        self.stream_errors.store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn snapshot(&self) -> PlaybackTelemetry {
+        let requested = self.requested_frames.load(Ordering::Relaxed);
+        let sample_rate = self.sample_rate.load(Ordering::Relaxed);
+        let frames = self.last_callback_frames.load(Ordering::Relaxed);
+        PlaybackTelemetry {
+            requested_frames: (requested != 0).then_some(requested),
+            last_callback_frames: (frames != 0).then_some(frames),
+            last_callback_ms: (frames != 0 && sample_rate != 0)
+                .then_some(frames as f32 * 1000.0 / sample_rate as f32),
+            stream_errors: self.stream_errors.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Запустить воспроизведение на указанном (или дефолтном) устройстве.
 pub fn start(
     host: &cpal::Host,
     device_name: Option<&str>,
     shared: std::sync::Arc<Shared>,
+    latency: LatencyProfile,
 ) -> anyhow::Result<cpal::Stream> {
     let device = find_output_device(host, device_name)?;
     let dname = device.name().unwrap_or_else(|_| "<unknown>".into());
 
     let default_sc = device.default_output_config()?;
-    let chosen = choose_supported_config(&device)
-        .unwrap_or_else(|| (default_sc.config(), default_sc.sample_format()));
-
-    let mut candidates: Vec<(StreamConfig, SampleFormat)> = Vec::with_capacity(3);
-    let mut fixed = chosen.0.clone();
-    fixed.buffer_size = BufferSize::Fixed(DESIRED_BUFFER);
-    candidates.push((fixed, chosen.1));
-    candidates.push(chosen);
-    candidates.push((default_sc.config(), default_sc.sample_format()));
+    let preferred = choose_supported_configs(&device, default_sc.sample_format());
+    let candidates = config_candidates(
+        latency,
+        preferred,
+        (default_sc.config(), default_sc.sample_format()),
+    );
 
     let mut last_err: Option<AudioError> = None;
     let mut built: Option<(cpal::Stream, StreamConfig)> = None;
@@ -339,7 +396,7 @@ pub fn start(
                 break;
             }
             Err(e) => {
-                tracing::warn!(error = %e, buffer = ?cfg.buffer_size, "output stream build failed, retrying");
+                tracing::warn!(error = %e, requested_buffer = ?cfg.buffer_size, "output stream build failed, retrying");
                 last_err = Some(e);
             }
         }
@@ -360,12 +417,13 @@ pub fn start(
         pb.clear_monitor();
     }
 
+    shared.playback_telemetry.configure(&cfg);
     stream.play()?;
     tracing::info!(
         device = %dname,
         rate = cfg.sample_rate.0,
         channels = cfg.channels,
-        buffer = ?cfg.buffer_size,
+        requested_buffer = ?cfg.buffer_size,
         "playback started"
     );
     Ok(stream)
@@ -383,16 +441,40 @@ fn find_output_device(host: &cpal::Host, name: Option<&str>) -> Result<cpal::Dev
     }
 }
 
-fn choose_supported_config(device: &cpal::Device) -> Option<(StreamConfig, SampleFormat)> {
-    let mut ranges: Vec<_> = device.supported_output_configs().ok()?.collect();
-    ranges.sort_by_key(|r| (r.channels() != 2, r.channels()));
+/// Все поддерживаемые нами F32/I16/U16 конфигурации на 48 кГц.
+/// Непригодный формат одного диапазона не отсекает остальные диапазоны драйвера.
+fn choose_supported_configs(
+    device: &cpal::Device,
+    default_format: SampleFormat,
+) -> Vec<(StreamConfig, SampleFormat)> {
+    let mut ranges: Vec<_> = match device.supported_output_configs() {
+        Ok(ranges) => ranges
+            .filter(|r| is_supported_sample_format(r.sample_format()))
+            .collect(),
+        Err(_) => return Vec::new(),
+    };
+    ranges.sort_by_key(|r| {
+        (
+            r.channels() != 2,
+            r.sample_format() != default_format,
+            r.channels(),
+        )
+    });
     ranges
         .iter()
-        .find(|r| r.min_sample_rate().0 <= SAMPLE_RATE && SAMPLE_RATE <= r.max_sample_rate().0)
+        .filter(|r| r.min_sample_rate().0 <= SAMPLE_RATE && SAMPLE_RATE <= r.max_sample_rate().0)
         .map(|r| {
             let sc = r.with_sample_rate(SampleRate(SAMPLE_RATE));
             (sc.config(), sc.sample_format())
         })
+        .collect()
+}
+
+fn is_supported_sample_format(format: SampleFormat) -> bool {
+    matches!(
+        format,
+        SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16
+    )
 }
 
 fn build_stream(
@@ -418,12 +500,25 @@ where
     T: SizedSample + cpal::FromSample<f32>,
 {
     let shared = shared.clone();
+    let error_shared = shared.clone();
+    let channels = cfg.channels.max(1) as usize;
     device.build_output_stream(
         cfg,
         move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+            let frames = (data.len() / channels).min(u32::MAX as usize) as u32;
+            shared
+                .playback_telemetry
+                .last_callback_frames
+                .store(frames, Ordering::Relaxed);
             shared.playback.lock().render(data);
         },
-        |e| tracing::error!("playback stream error: {e}"),
+        move |e| {
+            error_shared
+                .playback_telemetry
+                .stream_errors
+                .fetch_add(1, Ordering::Relaxed);
+            tracing::error!("playback stream error: {e}");
+        },
         None,
     )
 }
@@ -436,58 +531,108 @@ mod tests {
         Bytes::copy_from_slice(s.as_bytes())
     }
 
+    fn assert_frame(pop: Pop, expected: &[u8]) {
+        match pop {
+            Pop::Frame(payload) => assert_eq!(&payload[..], expected),
+            _ => panic!("ожидался кадр {expected:?}"),
+        }
+    }
+
     #[test]
     fn jitter_orders_out_of_order() {
         let mut j = JitterBuffer::new();
         j.push(2, b("c"));
         j.push(0, b("a"));
         j.push(1, b("b"));
-        // Буфер набран (3 кадра) — пошло воспроизведение по порядку.
-        match j.pop() {
-            Pop::Frame(p) => assert_eq!(&p[..], b"a"),
-            _ => panic!("ожидался кадр"),
-        }
-        match j.pop() {
-            Pop::Frame(p) => assert_eq!(&p[..], b"b"),
-            _ => panic!("ожидался кадр"),
-        }
+        assert_frame(j.pop(), b"a");
+        assert_frame(j.pop(), b"b");
+        assert_frame(j.pop(), b"c");
+    }
+
+    #[test]
+    fn jitter_gap_uses_plc_and_advances_expected_seq() {
+        let mut j = JitterBuffer::new();
+        j.push(0, b("a"));
+        j.push(2, b("c"));
+        assert_frame(j.pop(), b"a");
+        // seq=2 уже есть, но ожидается seq=1: нельзя перескакивать через gap.
+        assert!(matches!(j.pop(), Pop::Plc));
+        assert_frame(j.pop(), b"c");
     }
 
     #[test]
     fn jitter_drops_late() {
         let mut j = JitterBuffer::new();
-        for s in 0..3 {
-            j.push(s, b("x"));
-        }
-        let _ = j.pop(); // seq 0 -> next_seq = 1
-        let _ = j.pop(); // seq 1 -> next_seq = 2
-        j.push(0, b("late")); // опоздал — должен быть отброшен
+        j.push(0, b("a"));
+        j.push(1, b("b"));
+        assert_frame(j.pop(), b"a");
+        assert_frame(j.pop(), b"b"); // next_seq = 2
+        j.push(0, b("late"));
         j.push(2, b("y"));
-        match j.pop() {
-            Pop::Frame(p) => assert_eq!(&p[..], b"y"),
-            _ => panic!("ожидался кадр seq=2"),
-        }
+        assert_frame(j.pop(), b"y");
         assert!(matches!(j.pop(), Pop::Plc));
     }
 
     #[test]
-    fn jitter_waits_for_target() {
+    fn jitter_waits_for_two_frame_target() {
         let mut j = JitterBuffer::new();
         j.push(0, b("a"));
         assert!(matches!(j.pop(), Pop::Wait));
         j.push(1, b("b"));
-        j.push(2, b("c"));
-        assert!(matches!(j.pop(), Pop::Frame(_)));
+        assert_frame(j.pop(), b"a");
+    }
+
+    #[test]
+    fn jitter_handles_u32_wrap_and_reorder() {
+        let mut j = JitterBuffer::new();
+        j.push(0, b("zero"));
+        j.push(u32::MAX, b("max"));
+        j.push(1, b("one"));
+        assert_frame(j.pop(), b"max");
+        assert_frame(j.pop(), b"zero");
+        assert_frame(j.pop(), b"one");
     }
 
     #[test]
     fn jitter_resync_on_jump() {
         let mut j = JitterBuffer::new();
-        for s in 0..3 {
-            j.push(s, b("x"));
+        j.push(0, b("a"));
+        j.push(1, b("b"));
+        assert_frame(j.pop(), b"a");
+        j.push(1000, b("z"));
+        assert!(matches!(j.pop(), Pop::Wait));
+        j.push(1001, b("next"));
+        assert_frame(j.pop(), b"z");
+
+        j.push(3, b("restart"));
+        assert!(matches!(j.pop(), Pop::Wait));
+        j.push(4, b("after-restart"));
+        assert_frame(j.pop(), b"restart");
+    }
+
+    #[test]
+    fn jitter_never_exceeds_max_depth() {
+        let mut j = JitterBuffer::new();
+        for seq in 0..20 {
+            j.push(seq, b("x"));
+            assert!(j.frames.len() <= JITTER_MAX);
         }
-        let _ = j.pop();
-        j.push(1000, b("z")); // скачок -> ресинк
-        assert!(matches!(j.pop(), Pop::Wait)); // буфер снова набирается
+        assert_eq!(j.frames.len(), JITTER_MAX);
+        assert_frame(j.pop(), b"x");
+    }
+
+    #[test]
+    fn playback_telemetry_distinguishes_requested_and_measured_frames() {
+        let state = PlaybackTelemetryState::default();
+        state.configure(&StreamConfig {
+            channels: 2,
+            sample_rate: SampleRate(48_000),
+            buffer_size: BufferSize::Fixed(64),
+        });
+        state.last_callback_frames.store(480, Ordering::Relaxed);
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot.requested_frames, Some(64));
+        assert_eq!(snapshot.last_callback_frames, Some(480));
+        assert_eq!(snapshot.last_callback_ms, Some(10.0));
     }
 }

@@ -5,7 +5,7 @@
 //! ресемплинг в 48 кГц, gain/mute, подмес локального PCM, кодирование Opus —
 //! выполняется в отдельном потоке `jam-capture`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -15,26 +15,71 @@ use bytes::Bytes;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, SampleFormat, SampleRate, SizedSample, StreamConfig};
 use ringbuf::{HeapConsumer, HeapProducer, HeapRb};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{error::TrySendError, Sender};
 
 use jam_core::{FRAME_SIZE, SAMPLE_RATE};
 
 use crate::resample::RateConverter;
 use crate::{
-    normalize_input_gain, AudioError, CaptureInfo, SendSyncStream, Shared, FRAME_SAMPLES,
-    LOCAL_RING, MONITOR_RING,
+    config_candidates, normalize_input_gain, AudioError, CaptureInfo, CaptureTelemetry,
+    LatencyProfile, SendSyncStream, Shared, FRAME_SAMPLES, LOCAL_RING, MONITOR_RING,
 };
 
-/// Ёмкость кольца захвата: с запасом на до 8 каналов ≈ 1 с.
-const CAPTURE_RING: usize = SAMPLE_RATE as usize * 8;
-/// Желаемый размер буфера устройства (сэмплов на канал) = 10 мс при 48 кГц.
-const DESIRED_BUFFER: u32 = 480;
+/// Не накапливаем больше 75 мс необработанного входа при любом числе каналов.
+const CAPTURE_RING_MS: u32 = 75;
+
+fn capture_ring_capacity(sample_rate: u32, channels: u16) -> usize {
+    (sample_rate as usize)
+        .saturating_mul(channels.max(1) as usize)
+        .saturating_mul(CAPTURE_RING_MS as usize)
+        / 1000
+}
 
 pub struct CaptureHandle {
     pub stop: Arc<AtomicBool>,
     pub stream: SendSyncStream,
     pub worker: JoinHandle<()>,
     pub info: CaptureInfo,
+    pub telemetry: Arc<CaptureTelemetryState>,
+}
+
+pub struct CaptureTelemetryState {
+    sample_rate: u32,
+    requested_frames: Option<u32>,
+    last_callback_frames: AtomicU32,
+    ring_overflows: AtomicU64,
+    outgoing_drops: AtomicU64,
+}
+
+impl CaptureTelemetryState {
+    fn new(cfg: &StreamConfig) -> Self {
+        Self {
+            sample_rate: cfg.sample_rate.0,
+            requested_frames: requested_frames(cfg),
+            last_callback_frames: AtomicU32::new(0),
+            ring_overflows: AtomicU64::new(0),
+            outgoing_drops: AtomicU64::new(0),
+        }
+    }
+
+    pub fn snapshot(&self) -> CaptureTelemetry {
+        let frames = self.last_callback_frames.load(Ordering::Relaxed);
+        CaptureTelemetry {
+            requested_frames: self.requested_frames,
+            last_callback_frames: (frames != 0).then_some(frames),
+            last_callback_ms: (frames != 0 && self.sample_rate != 0)
+                .then_some(frames as f32 * 1000.0 / self.sample_rate as f32),
+            ring_overflows: self.ring_overflows.load(Ordering::Relaxed),
+            outgoing_drops: self.outgoing_drops.load(Ordering::Relaxed),
+        }
+    }
+}
+
+fn requested_frames(cfg: &StreamConfig) -> Option<u32> {
+    match cfg.buffer_size {
+        BufferSize::Fixed(frames) => Some(frames),
+        BufferSize::Default => None,
+    }
 }
 
 /// Запустить захват с указанного (или дефолтного) устройства.
@@ -42,7 +87,8 @@ pub fn start(
     host: &cpal::Host,
     device_name: Option<&str>,
     shared: Arc<Shared>,
-    tx: UnboundedSender<Bytes>,
+    tx: Sender<Bytes>,
+    latency: LatencyProfile,
 ) -> anyhow::Result<CaptureHandle> {
     let device = find_input_device(host, device_name)?;
     let dname = device.name().unwrap_or_else(|_| "<unknown>".into());
@@ -53,24 +99,32 @@ pub fn start(
     // Сначала 48 кГц (предпочтительно stereo) с малым и драйверным буфером,
     // затем фактический default config устройства. Не требуем от звуковой карты
     // stereo/48 кГц: каналы и частота нормализуются после RT-колбэка.
-    let candidates =
-        config_candidates(preferred, (default_sc.config(), default_sc.sample_format()));
+    let candidates = config_candidates(
+        latency,
+        preferred,
+        (default_sc.config(), default_sc.sample_format()),
+    );
 
     let mut last_err: Option<AudioError> = None;
-    let mut built: Option<((cpal::Stream, HeapConsumer<f32>), StreamConfig)> = None;
+    let mut built: Option<(
+        (cpal::Stream, HeapConsumer<f32>),
+        StreamConfig,
+        Arc<CaptureTelemetryState>,
+    )> = None;
     for (cfg, fmt) in candidates {
-        match try_build(&device, &cfg, fmt) {
+        let telemetry = Arc::new(CaptureTelemetryState::new(&cfg));
+        match try_build(&device, &cfg, fmt, telemetry.clone()) {
             Ok(pair) => {
-                built = Some((pair, cfg));
+                built = Some((pair, cfg, telemetry));
                 break;
             }
             Err(e) => {
-                tracing::warn!(error = %e, buffer = ?cfg.buffer_size, "input stream build failed, retrying");
+                tracing::warn!(error = %e, requested_buffer = ?cfg.buffer_size, "input stream build failed, retrying");
                 last_err = Some(e);
             }
         }
     }
-    let ((stream, cons), cfg) = built.ok_or_else(|| {
+    let ((stream, cons), cfg, telemetry) = built.ok_or_else(|| {
         anyhow::anyhow!(
             "не удалось открыть вход '{dname}': {}",
             last_err
@@ -91,6 +145,7 @@ pub fn start(
         let shared = shared.clone();
         let dev_channels = cfg.channels as usize;
         let dev_rate = cfg.sample_rate.0;
+        let telemetry = telemetry.clone();
         std::thread::Builder::new()
             .name("jam-capture".into())
             .spawn(move || {
@@ -102,6 +157,7 @@ pub fn start(
                     dev_rate,
                     shared,
                     tx,
+                    telemetry,
                     stop,
                 );
             })
@@ -113,23 +169,21 @@ pub fn start(
         device = %dname,
         rate = cfg.sample_rate.0,
         channels = cfg.channels,
-        buffer = ?cfg.buffer_size,
+        requested_buffer = ?cfg.buffer_size,
         "capture started"
     );
     let info = CaptureInfo {
         device_name: dname,
         sample_rate: cfg.sample_rate.0,
         channels: cfg.channels,
-        buffer_frames: match cfg.buffer_size {
-            BufferSize::Fixed(frames) => Some(frames),
-            BufferSize::Default => None,
-        },
+        buffer_frames: requested_frames(&cfg),
     };
     Ok(CaptureHandle {
         stop,
         stream: SendSyncStream(stream),
         worker,
         info,
+        telemetry,
     })
 }
 
@@ -187,55 +241,18 @@ fn is_supported_sample_format(format: SampleFormat) -> bool {
     )
 }
 
-fn config_candidates(
-    preferred: Vec<(StreamConfig, SampleFormat)>,
-    default: (StreamConfig, SampleFormat),
-) -> Vec<(StreamConfig, SampleFormat)> {
-    let mut candidates = Vec::with_capacity(preferred.len() * 2 + 2);
-    for (cfg, format) in preferred {
-        push_config_candidate(&mut candidates, cfg, format);
-    }
-    push_config_candidate(&mut candidates, default.0, default.1);
-    candidates
-}
-
-fn push_config_candidate(
-    candidates: &mut Vec<(StreamConfig, SampleFormat)>,
-    cfg: StreamConfig,
-    format: SampleFormat,
-) {
-    let mut fixed = cfg.clone();
-    fixed.buffer_size = BufferSize::Fixed(DESIRED_BUFFER);
-    push_unique_config(candidates, fixed, format);
-
-    let mut driver_buffer = cfg;
-    driver_buffer.buffer_size = BufferSize::Default;
-    push_unique_config(candidates, driver_buffer, format);
-}
-
-fn push_unique_config(
-    candidates: &mut Vec<(StreamConfig, SampleFormat)>,
-    cfg: StreamConfig,
-    format: SampleFormat,
-) {
-    if !candidates
-        .iter()
-        .any(|(existing, existing_format)| *existing == cfg && *existing_format == format)
-    {
-        candidates.push((cfg, format));
-    }
-}
-
 fn try_build(
     device: &cpal::Device,
     cfg: &StreamConfig,
     fmt: SampleFormat,
+    telemetry: Arc<CaptureTelemetryState>,
 ) -> Result<(cpal::Stream, HeapConsumer<f32>), AudioError> {
-    let (prod, cons) = HeapRb::<f32>::new(CAPTURE_RING).split();
+    let capacity = capture_ring_capacity(cfg.sample_rate.0, cfg.channels);
+    let (prod, cons) = HeapRb::<f32>::new(capacity).split();
     let stream = match fmt {
-        SampleFormat::F32 => build_typed::<f32>(device, cfg, prod)?,
-        SampleFormat::I16 => build_typed::<i16>(device, cfg, prod)?,
-        SampleFormat::U16 => build_typed::<u16>(device, cfg, prod)?,
+        SampleFormat::F32 => build_typed::<f32>(device, cfg, prod, telemetry)?,
+        SampleFormat::I16 => build_typed::<i16>(device, cfg, prod, telemetry)?,
+        SampleFormat::U16 => build_typed::<u16>(device, cfg, prod, telemetry)?,
         other => return Err(AudioError::UnsupportedFormat(format!("{other:?}"))),
     };
     Ok((stream, cons))
@@ -246,18 +263,23 @@ fn build_typed<T>(
     device: &cpal::Device,
     cfg: &StreamConfig,
     mut prod: HeapProducer<f32>,
+    telemetry: Arc<CaptureTelemetryState>,
 ) -> Result<cpal::Stream, cpal::BuildStreamError>
 where
     T: SizedSample,
     f32: cpal::FromSample<T>,
 {
-    let mut overflows = 0u64;
+    let channels = cfg.channels.max(1) as usize;
     device.build_input_stream(
         cfg,
         move |data: &[T], _: &cpal::InputCallbackInfo| {
+            let frames = (data.len() / channels).min(u32::MAX as usize) as u32;
+            telemetry
+                .last_callback_frames
+                .store(frames, Ordering::Relaxed);
             for &s in data {
                 if prod.push(s.to_sample::<f32>()).is_err() {
-                    overflows += 1;
+                    let overflows = telemetry.ring_overflows.fetch_add(1, Ordering::Relaxed) + 1;
                     if overflows % 1000 == 1 {
                         tracing::warn!(overflows, "capture ring overflow, данные теряются");
                     }
@@ -278,13 +300,14 @@ fn worker_loop(
     dev_channels: usize,
     dev_rate: u32,
     shared: Arc<Shared>,
-    tx: UnboundedSender<Bytes>,
+    tx: Sender<Bytes>,
+    telemetry: Arc<CaptureTelemetryState>,
     stop: Arc<AtomicBool>,
 ) {
     let mut enc = match opus::Encoder::new(
         SAMPLE_RATE,
         opus::Channels::Stereo,
-        opus::Application::Audio,
+        opus::Application::LowDelay,
     ) {
         Ok(mut e) => {
             let _ = e.set_bitrate(opus::Bitrate::Bits(128_000));
@@ -293,6 +316,14 @@ fn worker_loop(
             }
             if let Err(err) = e.set_signal(opus::Signal::Music) {
                 tracing::warn!("opus set_signal: {err}");
+            }
+            match e.get_lookahead() {
+                Ok(samples) => tracing::info!(
+                    lookahead_samples = samples,
+                    lookahead_ms = samples as f32 * 1000.0 / SAMPLE_RATE as f32,
+                    "opus LowDelay encoder initialized"
+                ),
+                Err(err) => tracing::warn!("opus get_lookahead: {err}"),
             }
             e
         }
@@ -336,6 +367,7 @@ fn worker_loop(
                 &mut monitor_prod,
                 &mut local_cons,
                 &tx,
+                &telemetry,
             );
         }
     }
@@ -382,7 +414,8 @@ fn encode_and_send(
     shared: &Shared,
     monitor_prod: &mut HeapProducer<f32>,
     local_cons: &mut HeapConsumer<f32>,
-    tx: &UnboundedSender<Bytes>,
+    tx: &Sender<Bytes>,
+    telemetry: &CaptureTelemetryState,
 ) {
     // Gain и mute микрофона.
     let muted = shared.muted.load(Ordering::Relaxed);
@@ -421,8 +454,15 @@ fn encode_and_send(
 
     match enc.encode_float(frame, packet) {
         Ok(len) => {
-            // Приёмник отключился — просто роняем кадр, это нормально.
-            let _ = tx.send(Bytes::copy_from_slice(&packet[..len]));
+            let bytes = Bytes::copy_from_slice(&packet[..len]);
+            match tx.try_send(bytes) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    telemetry.outgoing_drops.fetch_add(1, Ordering::Relaxed);
+                }
+                // Приёмник отключился — роняем кадр, это нормально при остановке.
+                Err(TrySendError::Closed(_)) => {}
+            }
         }
         Err(e) => tracing::warn!("opus encode: {e}"),
     }
@@ -455,40 +495,88 @@ mod tests {
         let preferred = config(2, 48_000);
         let default = config(1, 44_100);
         let candidates = config_candidates(
+            LatencyProfile::Auto,
             vec![(preferred.clone(), SampleFormat::F32)],
             (default.clone(), SampleFormat::I16),
         );
 
-        assert_eq!(candidates.len(), 4);
+        assert_eq!(candidates.len(), 6);
         assert_eq!(candidates[0].0.channels, 2);
         assert_eq!(candidates[0].0.sample_rate.0, 48_000);
-        assert_eq!(candidates[0].0.buffer_size, BufferSize::Fixed(480));
-        assert_eq!(candidates[1].0.buffer_size, BufferSize::Default);
-        assert_eq!(candidates[2].0.channels, default.channels);
-        assert_eq!(candidates[2].0.sample_rate, default.sample_rate);
-        assert_eq!(candidates[2].0.buffer_size, BufferSize::Fixed(480));
-        assert_eq!(candidates[3].0, default);
-        assert_eq!(candidates[3].1, SampleFormat::I16);
+        assert_eq!(candidates[0].0.buffer_size, BufferSize::Fixed(240));
+        assert_eq!(candidates[1].0.buffer_size, BufferSize::Fixed(480));
+        assert_eq!(candidates[2].0.buffer_size, BufferSize::Default);
+        assert_eq!(candidates[3].0.channels, default.channels);
+        assert_eq!(candidates[3].0.sample_rate, default.sample_rate);
+        assert_eq!(candidates[3].0.buffer_size, BufferSize::Fixed(240));
+        assert_eq!(candidates[4].0.buffer_size, BufferSize::Fixed(480));
+        assert_eq!(candidates[5].0, default);
+        assert_eq!(candidates[5].1, SampleFormat::I16);
     }
 
     #[test]
     fn config_plan_preserves_default_when_no_preferred_config() {
         let default = config(6, 96_000);
-        let candidates = config_candidates(Vec::new(), (default.clone(), SampleFormat::U16));
-        assert_eq!(candidates.len(), 2);
+        let candidates = config_candidates(
+            LatencyProfile::Auto,
+            Vec::new(),
+            (default.clone(), SampleFormat::U16),
+        );
+        assert_eq!(candidates.len(), 3);
         assert_eq!(candidates[0].0.channels, 6);
         assert_eq!(candidates[0].0.sample_rate.0, 96_000);
-        assert_eq!(candidates[1].0, default);
+        assert_eq!(candidates[2].0, default);
     }
 
     #[test]
     fn config_plan_removes_duplicate_attempts() {
         let same = config(2, 48_000);
         let candidates = config_candidates(
+            LatencyProfile::Auto,
             vec![(same.clone(), SampleFormat::F32)],
             (same, SampleFormat::F32),
         );
-        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates.len(), 3);
+    }
+
+    #[test]
+    fn low_and_stable_profiles_use_their_ordered_buffer_candidates() {
+        let cfg = config(2, 48_000);
+        let low = config_candidates(
+            LatencyProfile::Low,
+            Vec::new(),
+            (cfg.clone(), SampleFormat::F32),
+        );
+        let low_buffers: Vec<_> = low.iter().map(|(cfg, _)| cfg.buffer_size).collect();
+        assert_eq!(
+            low_buffers,
+            vec![
+                BufferSize::Fixed(64),
+                BufferSize::Fixed(128),
+                BufferSize::Fixed(240),
+                BufferSize::Fixed(480),
+                BufferSize::Default,
+            ]
+        );
+
+        let stable =
+            config_candidates(LatencyProfile::Stable, Vec::new(), (cfg, SampleFormat::F32));
+        let stable_buffers: Vec<_> = stable.iter().map(|(cfg, _)| cfg.buffer_size).collect();
+        assert_eq!(
+            stable_buffers,
+            vec![
+                BufferSize::Fixed(480),
+                BufferSize::Fixed(960),
+                BufferSize::Default,
+            ]
+        );
+    }
+
+    #[test]
+    fn capture_ring_is_bounded_by_time_and_channel_count() {
+        assert_eq!(capture_ring_capacity(48_000, 1), 3_600);
+        assert_eq!(capture_ring_capacity(48_000, 2), 7_200);
+        assert_eq!(capture_ring_capacity(44_100, 2), 6_615);
     }
 
     #[test]

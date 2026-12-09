@@ -4,38 +4,61 @@
 //! Всё крутится на фоновом tokio-runtime; UI общается с сетевым менеджером
 //! через два unbounded-канала: команды (NetCmd) и события (NetEvent).
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use jam_core::{
-    AuthResponse, ClientMsg, CreateRoomRequest, LoginRequest, MediaKind, MediaPacket,
-    Participant, RegisterRequest, RoomId, RoomInfo, ServerMsg, UserId,
+    AuthResponse, ClientMsg, CreateRoomRequest, LoginRequest, MediaKind, MediaPacket, Participant,
+    RegisterRequest, RoomId, RoomInfo, ServerMsg, UserId,
 };
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{unbounded_channel, Receiver, UnboundedReceiver, UnboundedSender};
 use tokio::sync::Mutex;
 use tokio::task::AbortHandle;
 use tokio_tungstenite::tungstenite::Message;
 
-/// Токенизированный приёмник Opus-кадров от jam-audio (захват микрофона).
-/// Оборачивается в Arc<Mutex>, чтобы UDP-таск мог держать его между сессиями.
-pub type AudioSource = Arc<Mutex<UnboundedReceiver<Bytes>>>;
+/// Приёмник Opus-кадров от jam-audio. Канал ограничен несколькими кадрами:
+/// при сетевом stall устаревший звук отбрасывается, а не накапливается.
+pub type AudioSource = Arc<Mutex<Receiver<Bytes>>>;
+
+/// Прямой приёмник входящего Opus в аудиодвижок, минуя UI-поток и рендеринг видео.
+pub type AudioSink = Arc<dyn Fn(UserId, u32, Bytes) + Send + Sync + 'static>;
+type SharedAudioSink = Arc<RwLock<Option<AudioSink>>>;
 
 /// Команды от UI к сетевому менеджеру.
 pub enum NetCmd {
     /// Восстановить сессию из сохранённого токена (без повторного логина).
-    RestoreSession { server: String, token: String },
-    Register { server: String, username: String, password: String },
-    Login { server: String, username: String, password: String },
+    RestoreSession {
+        server: String,
+        token: String,
+    },
+    Register {
+        server: String,
+        username: String,
+        password: String,
+    },
+    Login {
+        server: String,
+        username: String,
+        password: String,
+    },
     /// Проверить токен, введённый вручную (OAuth-флоу).
-    LoginWithToken { server: String, token: String },
+    LoginWithToken {
+        server: String,
+        token: String,
+    },
     /// Сбросить токен (выход из аккаунта).
     Logout,
     ListRooms,
-    CreateRoom { name: String, max_participants: Option<usize> },
-    JoinRoom { room_id: RoomId },
+    CreateRoom {
+        name: String,
+        max_participants: Option<usize>,
+    },
+    JoinRoom {
+        room_id: RoomId,
+    },
     LeaveRoom,
     Chat(String),
     SetMuted(bool),
@@ -44,33 +67,52 @@ pub enum NetCmd {
     SendVideo(Bytes),
     /// Источник Opus-кадров (канал из jam_audio::AudioEngine::start_capture).
     SetAudioSource(AudioSource),
+    /// Назначить прямой приёмник сетевого звука без промежуточной UI-очереди.
+    SetAudioSink(Option<AudioSink>),
 }
 
 /// События от сетевого менеджера к UI.
 #[derive(Debug)]
 #[allow(dead_code)] // часть полей/вариантов — публичный контракт на будущее (Info, Chat.from)
 pub enum NetEvent {
-    AuthOk { token: String, profile: jam_core::UserProfile },
+    AuthOk {
+        token: String,
+        profile: jam_core::UserProfile,
+    },
     /// Введённый вручную токен (OAuth) прошёл проверку.
-    TokenAccepted { token: String },
+    TokenAccepted {
+        token: String,
+    },
     /// Токен недействителен (401) — нужно залогиниться заново.
     Unauthorized,
     Error(String),
     Info(String),
     Rooms(Vec<RoomInfo>),
     RoomCreated(RoomInfo),
-    JoinedRoom { room: RoomInfo, you: Participant },
+    JoinedRoom {
+        room: RoomInfo,
+        you: Participant,
+    },
     RoomClosed(String),
     LeftRoom,
     Participants(Vec<Participant>),
     ParticipantJoined(Participant),
     ParticipantLeft(UserId),
-    ParticipantState { user_id: UserId, muted: bool },
-    Chat { from: UserId, from_name: String, text: String, at: i64 },
-    /// Входящий Opus-кадр от участника (для engine.submit_remote_frame).
-    RemoteAudio { user_id: UserId, seq: u32, payload: Bytes },
+    ParticipantState {
+        user_id: UserId,
+        muted: bool,
+    },
+    Chat {
+        from: UserId,
+        from_name: String,
+        text: String,
+        at: i64,
+    },
     /// Входящий JPEG-кадр от участника.
-    RemoteVideo { user_id: UserId, jpeg: Bytes },
+    RemoteVideo {
+        user_id: UserId,
+        jpeg: Bytes,
+    },
 }
 
 /// Хэндл сетевого менеджера, живёт в UI-потоке.
@@ -118,6 +160,7 @@ struct Manager {
     token: Option<String>,
     session: Option<Session>,
     audio_rx: Option<AudioSource>,
+    audio_sink: SharedAudioSink,
     /// Таск, вычитывающий аудиоканал вхолостую, пока мы вне комнаты,
     /// чтобы буфер захвата не рос бесконечно.
     drain: Option<AbortHandle>,
@@ -142,6 +185,7 @@ async fn manager_main(cmd_rx: UnboundedReceiver<NetCmd>, evt: UnboundedSender<Ne
         token: None,
         session: None,
         audio_rx: None,
+        audio_sink: Arc::new(RwLock::new(None)),
         drain: None,
         want_room: false,
         seq_video: 0,
@@ -219,24 +263,40 @@ impl Manager {
                 self.server = normalize_server(&server);
                 self.token = Some(token);
             }
-            NetCmd::Register { server, username, password } => {
+            NetCmd::Register {
+                server,
+                username,
+                password,
+            } => {
                 self.server = normalize_server(&server);
                 let http = self.http.clone();
                 let url = format!("{}/auth/register", self.server);
                 let evt = self.evt.clone();
                 tokio::spawn(async move {
-                    let body = RegisterRequest { username, password, display_name: None };
+                    let body = RegisterRequest {
+                        username,
+                        password,
+                        display_name: None,
+                    };
                     match rest_post::<_, AuthResponse>(&http, &url, &body, None).await {
                         Ok(r) => {
-                            let _ = evt.send(NetEvent::AuthOk { token: r.token, profile: r.user });
+                            let _ = evt.send(NetEvent::AuthOk {
+                                token: r.token,
+                                profile: r.user,
+                            });
                         }
                         Err(e) => {
-                            let _ = evt.send(NetEvent::Error(format!("Регистрация: {}", e.message())));
+                            let _ =
+                                evt.send(NetEvent::Error(format!("Регистрация: {}", e.message())));
                         }
                     }
                 });
             }
-            NetCmd::Login { server, username, password } => {
+            NetCmd::Login {
+                server,
+                username,
+                password,
+            } => {
                 self.server = normalize_server(&server);
                 let http = self.http.clone();
                 let url = format!("{}/auth/login", self.server);
@@ -245,7 +305,10 @@ impl Manager {
                     let body = LoginRequest { username, password };
                     match rest_post::<_, AuthResponse>(&http, &url, &body, None).await {
                         Ok(r) => {
-                            let _ = evt.send(NetEvent::AuthOk { token: r.token, profile: r.user });
+                            let _ = evt.send(NetEvent::AuthOk {
+                                token: r.token,
+                                profile: r.user,
+                            });
                         }
                         Err(e) => {
                             let _ = evt.send(NetEvent::Error(format!("Вход: {}", e.message())));
@@ -270,7 +333,8 @@ impl Manager {
                             let _ = evt.send(NetEvent::Unauthorized);
                         }
                         Err(e) => {
-                            let _ = evt.send(NetEvent::Error(format!("Проверка токена: {}", e.message())));
+                            let _ = evt
+                                .send(NetEvent::Error(format!("Проверка токена: {}", e.message())));
                         }
                     }
                 });
@@ -296,12 +360,16 @@ impl Manager {
                             let _ = evt.send(NetEvent::Unauthorized);
                         }
                         Err(e) => {
-                            let _ = evt.send(NetEvent::Error(format!("Список комнат: {}", e.message())));
+                            let _ = evt
+                                .send(NetEvent::Error(format!("Список комнат: {}", e.message())));
                         }
                     }
                 });
             }
-            NetCmd::CreateRoom { name, max_participants } => {
+            NetCmd::CreateRoom {
+                name,
+                max_participants,
+            } => {
                 let Some(token) = self.token.clone() else {
                     self.evt(NetEvent::Unauthorized);
                     return;
@@ -323,7 +391,10 @@ impl Manager {
                             let _ = evt.send(NetEvent::Unauthorized);
                         }
                         Err(e) => {
-                            let _ = evt.send(NetEvent::Error(format!("Создание комнаты: {}", e.message())));
+                            let _ = evt.send(NetEvent::Error(format!(
+                                "Создание комнаты: {}",
+                                e.message()
+                            )));
                         }
                     }
                 });
@@ -338,8 +409,11 @@ impl Manager {
                 let evt = self.evt.clone();
                 let internal = self.internal_tx.clone();
                 let audio_rx = self.audio_rx.clone();
+                let audio_sink = self.audio_sink.clone();
                 self.want_room = true;
-                tokio::spawn(join_room(server, token, room_id, evt, internal, audio_rx));
+                tokio::spawn(join_room(
+                    server, token, room_id, evt, internal, audio_rx, audio_sink,
+                ));
             }
             NetCmd::LeaveRoom => {
                 self.want_room = false;
@@ -376,6 +450,9 @@ impl Manager {
                 if self.session.is_none() {
                     self.start_drain();
                 }
+            }
+            NetCmd::SetAudioSink(sink) => {
+                *self.audio_sink.write().unwrap_or_else(|e| e.into_inner()) = sink;
             }
         }
     }
@@ -470,7 +547,10 @@ async fn rest_post<B: serde::Serialize, T: serde::de::DeserializeOwned>(
 async fn finish<T: serde::de::DeserializeOwned>(
     req: reqwest::RequestBuilder,
 ) -> Result<T, RestError> {
-    let resp = req.send().await.map_err(|e| RestError::Other(format!("нет связи: {e}")))?;
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| RestError::Other(format!("нет связи: {e}")))?;
     let status = resp.status();
     if status.as_u16() == 401 || status.as_u16() == 403 {
         return Err(RestError::Unauthorized);
@@ -493,12 +573,15 @@ async fn join_room(
     evt: UnboundedSender<NetEvent>,
     internal: UnboundedSender<InternalMsg>,
     audio_rx: Option<AudioSource>,
+    audio_sink: SharedAudioSink,
 ) {
     let url = ws_url(&server, room_id, &token);
     let (ws, _resp) = match tokio_tungstenite::connect_async(&url).await {
         Ok(v) => v,
         Err(e) => {
-            let _ = evt.send(NetEvent::Error(format!("Не удалось войти в комнату (WS): {e}")));
+            let _ = evt.send(NetEvent::Error(format!(
+                "Не удалось войти в комнату (WS): {e}"
+            )));
             return;
         }
     };
@@ -544,7 +627,12 @@ async fn join_room(
     })
     .await;
 
-    let Some(ServerMsg::Welcome { room, you, media_port }) = welcome.ok().flatten() else {
+    let Some(ServerMsg::Welcome {
+        room,
+        you,
+        media_port,
+    }) = welcome.ok().flatten()
+    else {
         let _ = evt.send(NetEvent::Error(
             "Сервер не подтвердил вход в комнату (таймаут Welcome)".to_string(),
         ));
@@ -555,7 +643,10 @@ async fn join_room(
     };
 
     let user_id = you.user_id;
-    let _ = evt.send(NetEvent::JoinedRoom { room: room.clone(), you });
+    let _ = evt.send(NetEvent::JoinedRoom {
+        room: room.clone(),
+        you,
+    });
 
     // UDP-сокет для медиа.
     let udp = match UdpSocket::bind("0.0.0.0:0").await {
@@ -632,11 +723,11 @@ async fn join_room(
                         }
                         match pkt.kind {
                             MediaKind::Audio => {
-                                let _ = evt.send(NetEvent::RemoteAudio {
-                                    user_id: pkt.user_id,
-                                    seq: pkt.seq,
-                                    payload: pkt.payload,
-                                });
+                                let sink =
+                                    audio_sink.read().unwrap_or_else(|e| e.into_inner()).clone();
+                                if let Some(sink) = sink {
+                                    sink(pkt.user_id, pkt.seq, pkt.payload);
+                                }
                             }
                             MediaKind::Video => {
                                 let _ = evt.send(NetEvent::RemoteVideo {
@@ -712,7 +803,14 @@ async fn join_room(
     });
     tasks.push(reader.abort_handle());
 
-    let session = Session { ws_tx, udp, room_id, user_id, t0, tasks };
+    let session = Session {
+        ws_tx,
+        udp,
+        room_id,
+        user_id,
+        t0,
+        tasks,
+    };
     let _ = internal.send(InternalMsg::SessionEstablished(session));
 }
 
@@ -722,9 +820,17 @@ fn forward_server_msg(sm: ServerMsg, evt: &UnboundedSender<NetEvent>) {
         ServerMsg::ParticipantJoined { participant } => NetEvent::ParticipantJoined(participant),
         ServerMsg::ParticipantLeft { user_id } => NetEvent::ParticipantLeft(user_id),
         ServerMsg::Participants { list } => NetEvent::Participants(list),
-        ServerMsg::Chat { from, from_name, text, at } => {
-            NetEvent::Chat { from, from_name, text, at }
-        }
+        ServerMsg::Chat {
+            from,
+            from_name,
+            text,
+            at,
+        } => NetEvent::Chat {
+            from,
+            from_name,
+            text,
+            at,
+        },
         ServerMsg::ParticipantState { user_id, muted } => {
             NetEvent::ParticipantState { user_id, muted }
         }

@@ -8,6 +8,8 @@ New-Item -ItemType Directory -Force -Path $dest | Out-Null
 foreach ($f in @("fork_jam.exe", "jam-server.exe", "icon.ico", "logo.jpg", "README.md", "uninstall.bat", "uninstall.ps1")) {
     Copy-Item -Force (Join-Path $src $f) $dest
 }
+New-Item -ItemType Directory -Force -Path (Join-Path $dest "docs") | Out-Null
+Copy-Item -Force (Join-Path $src "docs\audio-interfaces.md") (Join-Path $dest "docs\audio-interfaces.md")
 
 $exe = Join-Path $dest "fork_jam.exe"
 $ico = Join-Path $dest "icon.ico"

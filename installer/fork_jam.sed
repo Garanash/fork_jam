@@ -39,8 +39,10 @@ FILE5="install.bat"
 FILE6="uninstall.bat"
 FILE7="install.ps1"
 FILE8="uninstall.ps1"
+FILE9="audio-interfaces.md"
 [SourceFiles]
 SourceFiles0=C:\Users\PC\Documents\Kimi\Workspaces\fork_repetition\installer\package\
+SourceFiles1=C:\Users\PC\Documents\Kimi\Workspaces\fork_repetition\installer\package\docs\
 [SourceFiles0]
 %FILE0%=
 %FILE1%=
@@ -51,3 +53,5 @@ SourceFiles0=C:\Users\PC\Documents\Kimi\Workspaces\fork_repetition\installer\pac
 %FILE6%=
 %FILE7%=
 %FILE8%=
+[SourceFiles1]
+%FILE9%=
