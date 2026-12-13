@@ -105,6 +105,8 @@ pub struct JamApp {
 
     // --- видео ---
     camera: Option<CameraSystem>,
+    /// Пока false, USB-камеру не открываем. По умолчанию включена.
+    camera_enabled: bool,
     own_tex: Option<egui::TextureHandle>,
     remote_tex: HashMap<UserId, egui::TextureHandle>,
 
@@ -198,6 +200,7 @@ impl JamApp {
             pump_acc: 0.0,
             tap_rx: None,
             camera: None,
+            camera_enabled: true,
             own_tex: None,
             remote_tex: HashMap::new(),
             textures: HashMap::new(),
@@ -338,11 +341,6 @@ impl JamApp {
         self.screen = Screen::Room;
 
         self.start_audio();
-
-        // Камера — один раз за сессию приложения.
-        if self.camera.is_none() {
-            self.camera = video::start_camera();
-        }
     }
 
     fn leave_room_local(&mut self) {
@@ -455,25 +453,88 @@ impl JamApp {
         }
     }
 
+    /// Камера жива только на экране комнаты и только если её не выключили.
+    fn sync_camera(&mut self) {
+        let should = self.screen == Screen::Room && self.camera_enabled;
+        if should && self.camera.is_none() {
+            self.camera = Some(video::start_camera());
+        } else if !should && (self.camera.is_some() || self.own_tex.is_some()) {
+            self.camera = None;
+            self.own_tex = None;
+        }
+    }
+
+    fn set_camera_enabled(&mut self, enabled: bool) {
+        self.camera_enabled = enabled;
+        self.camera = None;
+        self.own_tex = None;
+        if self.screen == Screen::Room && self.camera_enabled {
+            self.camera = Some(video::start_camera());
+        }
+    }
+
+    fn retry_camera(&mut self) {
+        self.camera_enabled = true;
+        self.camera = None;
+        self.own_tex = None;
+        if self.screen == Screen::Room {
+            self.camera = Some(video::start_camera());
+        }
+    }
+
+    fn camera_status_line(&self) -> String {
+        if !self.camera_enabled {
+            return "Камера выключена".to_string();
+        }
+        match self.camera.as_ref().map(|c| c.phase()) {
+            Some(video::CameraPhase::Live { summary }) => summary,
+            Some(video::CameraPhase::Failed(err)) => err,
+            Some(video::CameraPhase::Starting) | None => "Подключение камеры…".to_string(),
+        }
+    }
+
+    fn camera_placeholder(&self) -> &'static str {
+        if !self.camera_enabled {
+            "камера выключена"
+        } else {
+            match self.camera.as_ref().map(|c| c.phase()) {
+                Some(video::CameraPhase::Failed(_)) => "камера недоступна",
+                Some(video::CameraPhase::Live { .. }) => "ожидание кадра",
+                Some(video::CameraPhase::Starting) | None => "подключение…",
+            }
+        }
+    }
+
     fn pump_camera(&mut self, ctx: &egui::Context) {
         if self.screen != Screen::Room {
             return;
         }
-        let Some(cam) = &self.camera else { return };
-        if let Ok(mut p) = cam.preview.lock() {
-            if let Some(fr) = p.take() {
-                let img =
-                    egui::ColorImage::from_rgb([fr.width as usize, fr.height as usize], &fr.rgb);
-                match &mut self.own_tex {
-                    Some(t) => t.set(img, egui::TextureOptions::LINEAR),
-                    None => {
-                        self.own_tex =
-                            Some(ctx.load_texture("me", img, egui::TextureOptions::LINEAR));
-                    }
+        // try_lock и один JPEG: окно не ждёт поток камеры и не выплёскивает пачку в сеть.
+        let (frame, jpeg) = {
+            let Some(cam) = &self.camera else {
+                return;
+            };
+            let frame = match cam.preview.try_lock() {
+                Ok(mut guard) => guard.take(),
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().take(),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            };
+            let mut latest = None;
+            while let Ok(packet) = cam.jpeg_rx.try_recv() {
+                latest = Some(packet);
+            }
+            (frame, latest)
+        };
+        if let Some(fr) = frame {
+            let img = egui::ColorImage::from_rgb([fr.width as usize, fr.height as usize], &fr.rgb);
+            match &mut self.own_tex {
+                Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                None => {
+                    self.own_tex = Some(ctx.load_texture("me", img, egui::TextureOptions::LINEAR));
                 }
             }
         }
-        while let Ok(jpeg) = cam.jpeg_rx.try_recv() {
+        if let Some(jpeg) = jpeg {
             self.net.send(NetCmd::SendVideo(jpeg));
         }
     }
@@ -1441,6 +1502,33 @@ impl JamApp {
     fn ui_video_panel(&mut self, ui: &mut egui::Ui) {
         Self::heading(ui, "Видео");
         ui.add_space(4.0);
+        let phase = self.camera.as_ref().map(|c| c.phase());
+        let enabled = self.camera_enabled;
+        let mut toggle = false;
+        let mut retry = false;
+        ui.horizontal(|ui| {
+            let label = if enabled {
+                "Выключить камеру"
+            } else {
+                "Включить камеру"
+            };
+            if ui.add(Self::btn_neutral(label)).clicked() {
+                toggle = true;
+            }
+            if matches!(phase, Some(video::CameraPhase::Failed(_)))
+                && ui.add(Self::btn_neutral("Повторить")).clicked()
+            {
+                retry = true;
+            }
+        });
+        if toggle {
+            self.set_camera_enabled(!enabled);
+        }
+        if retry {
+            self.retry_camera();
+        }
+        Self::muted(ui, self.camera_status_line());
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             // Собственная камера
             ui.vertical(|ui| {
@@ -1462,7 +1550,7 @@ impl JamApp {
                         ui.painter().text(
                             rect.center(),
                             egui::Align2::CENTER_CENTER,
-                            "камера недоступна",
+                            self.camera_placeholder(),
                             egui::FontId::proportional(12.0),
                             theme::MUTED,
                         );
@@ -1749,6 +1837,7 @@ impl eframe::App for JamApp {
         while let Some(e) = self.net.try_recv() {
             self.handle_event(ctx, e);
         }
+        self.sync_camera();
         self.pump_audio_bus();
         self.poll_levels();
         self.pump_camera(ctx);
